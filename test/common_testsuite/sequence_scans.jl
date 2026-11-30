@@ -225,4 +225,20 @@ function sequence_scans_testsuite(Backend)
             end
         end
     end
+
+    # Dual numbers in an argument other than `x` or `v` (FluxML/NNlib.jl#917), as from
+    # ForwardDiff or `Zygote.hessian`: the generic path on the CPU
+    !test_gpu && @testset "dual numbers" begin
+        x, dt, A, B, C, D, S0 = ssd_inputs(2, 2, 3, 1, 5, 1)
+        fA = A -> sum(abs2, NNlib.ssd_scan(x, dt, A, B, C; D, initial_state=S0, chunk_size=4)[1])
+        @test Zygote.hessian(fA, A) ≈ ForwardDiff.hessian(fA, A)
+        fS = S0 -> sum(NNlib.ssd_scan(x, dt, A, B, C; D, initial_state=S0, chunk_size=4)[2])
+        @test ForwardDiff.gradient(fS, S0) ≈ Zygote.gradient(fS, S0)[1]
+
+        q, k, v, g, beta, S0 = delta_inputs(3, 1, 2, 2, 5, 1)
+        fg = g -> sum(abs2, NNlib.gated_delta_rule(q, k, v, g, beta; initial_state=S0, chunk_size=4)[1])
+        @test Zygote.hessian(fg, g) ≈ ForwardDiff.hessian(fg, g)
+        fS = S0 -> sum(NNlib.gated_delta_rule(q, k, v, g, beta; initial_state=S0, chunk_size=4)[2])
+        @test ForwardDiff.gradient(fS, S0) ≈ Zygote.gradient(fS, S0)[1]
+    end
 end
