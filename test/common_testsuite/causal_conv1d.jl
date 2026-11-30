@@ -81,4 +81,41 @@ function causal_conv1d_testsuite(Backend)
         @test test_gradients((x, w, bias, state) -> conv_and_state(x, w, bias, state; lengths=[3, 7]),
                              x, w, bias, state; test_gpu, compare=AutoZygote())
     end
+
+    # FluxML/NNlib.jl#929: the pullback conjugates for complex numbers, and keeps the dual
+    # numbers of `Zygote.hessian`; the generic path on the CPU
+    !test_gpu && @testset "complex numbers and second derivatives" begin
+        # the gradient of a real loss for a complex array, ∂/∂re + im * ∂/∂im, by central differences
+        function fd_grad(f, z; h = 1e-6)
+            g = similar(z, ComplexF64)
+            for i in eachindex(z)
+                e = zero(z); e[i] = 1
+                g[i] = complex((f(z + h * e) - f(z - h * e)) / 2h,
+                               (f(z + im * h * e) - f(z - im * h * e)) / 2h)
+            end
+            return eltype(z) <: Real ? real(g) : g
+        end
+        x, w = randn(rng, ComplexF64, 3, 5, 2), randn(rng, ComplexF64, 4, 3)
+        bias, state = randn(rng, ComplexF64, 3), randn(rng, ComplexF64, 3, 3, 2)
+        loss(x, w, bias, state) = sum(abs2, NNlib.causal_conv1d(x, w; bias, state)[1])
+        args = (x, w, bias, state)
+        grads = Zygote.gradient(loss, args...)
+        for i in 1:4
+            fi = a -> loss(ntuple(j -> j == i ? a : args[j], 4)...)
+            @test grads[i] ≈ fd_grad(fi, args[i]) atol=1e-6
+        end
+        # real `x` with complex `w`, and the other way around
+        xr, wr = randn(rng, 3, 5, 2), randn(rng, 4, 3)
+        l(x, w) = sum(abs2, NNlib.causal_conv1d(x, w)[1])
+        for (a, b) in ((xr, w), (x, wr))
+            ga, gb = Zygote.gradient(l, a, b)
+            @test eltype(ga) == eltype(a) && eltype(gb) == eltype(b)
+            @test ga ≈ fd_grad(a -> l(a, b), a) atol=1e-6
+            @test gb ≈ fd_grad(b -> l(a, b), b) atol=1e-6
+        end
+        fw = w -> sum(abs2, NNlib.causal_conv1d(xr, w)[1])
+        @test Zygote.hessian(fw, wr) ≈ ForwardDiff.hessian(fw, wr)
+        fx = x -> sum(abs2, NNlib.causal_conv1d(x, wr)[1])
+        @test Zygote.hessian(fx, xr) ≈ ForwardDiff.hessian(fx, xr)
+    end
 end

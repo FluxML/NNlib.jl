@@ -93,14 +93,16 @@ function rrule(::typeof(causal_conv), xs::AbstractArray{<:Any,3}, w::AbstractMat
     function causal_conv_pullback(Δ)
         Δ = unthunk(Δ)
         K, n = size(w, 1), size(Δ, 2)
-        # the input `j` taps the outputs `j - K + 1` to `j`, with the filter reversed
-        dxs = shifted_sum!(similar(xs), w[end:-1:1, :],
+        # the input `j` taps the outputs `j - K + 1` to `j`, with the filter reversed. The
+        # buffers take the type of the products, e.g. dual numbers of a `Δ` under
+        # `Zygote.hessian`, and `conj` makes the gradients right for complex numbers.
+        dxs = shifted_sum!(similar(xs, promote_type(eltype(Δ), eltype(w))), conj.(w[end:-1:1, :]),
                            pad_zeros(Δ, (K - 1, K - 1); dims=2), Val(K))
-        dw = similar(w)
+        dw = similar(w, promote_type(eltype(Δ), eltype(xs)))
         for j in 1:K
-            view(dw, j, :) .= vec(sum(Δ .* view(xs, :, j:(j + n - 1), :); dims=(2, 3)))
+            view(dw, j, :) .= vec(sum(Δ .* conj.(view(xs, :, j:(j + n - 1), :)); dims=(2, 3)))
         end
-        return NoTangent(), dxs, dw
+        return NoTangent(), ProjectTo(xs)(dxs), ProjectTo(w)(dw)
     end
     return y, causal_conv_pullback
 end
