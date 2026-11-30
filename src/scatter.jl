@@ -255,8 +255,13 @@ scatter_empty(op::typeof(mean), T) = zero(T)
 ∇scatter!_src(op::Union{typeof(*),typeof(/)}, Δ, dst_old, dst, src, idx) =
     gather(dst_old, idx; checkbounds = false) .* ∇scatter_src(op, Δ, dst, src, idx)
 ∇scatter!_dst(op, Δ, dst_old, dst, src, idx) = Δ
-∇scatter!_dst(op::Union{typeof(max),typeof(min)}, Δ, dst_old, dst, src, idx) =
-    (dst_old .== op.(dst_old, dst)) .* Δ
+function ∇scatter!_dst(op::Union{typeof(max),typeof(min)}, Δ, dst_old, dst, src, idx)
+    kept = dst_old .== dst
+    counts = extremum_tie_counts(dst, extremum_ties(dst, src, idx), idx, kept)
+    return kept .* Δ ./ counts
+end
+∇scatter!_src(op::Union{typeof(max),typeof(min)}, Δ, dst_old, dst, src, idx) =
+    ∇extremum_src(Δ, dst, src, idx, dst_old .== dst)
 # dst_new = dst_old * P (or dst_old / P), with P the product of the sources scattered to each entry
 ∇scatter!_dst(::typeof(*), Δ, dst_old, dst, src, idx) =
     Δ .* scatter(*, src, idx; dstsize = size(dst), checkbounds = false)
@@ -271,7 +276,33 @@ modify_src(::typeof(/), X, Y) = .-X ./ Y.^2
 ∇scatter_src(op::Union{typeof(+),typeof(-)}, Δ, dst, src, idx) =
     modify_src(op, gather(Δ, idx; checkbounds = false))
 ∇scatter_src(::Union{typeof(max),typeof(min)}, Δ, dst, src, idx) =
-    (src .== gather(dst, idx; checkbounds = false)) .* gather(Δ, idx; checkbounds = false)
+    ∇extremum_src(Δ, dst, src, idx, false)
+
+# For `max` and `min`, every value equal to the extremum of a destination gets an equal share
+# of its cotangent, so that the shares add up to `Δ` (the Mooncake rules split ties the same
+# way). `start_tied` marks the destinations whose starting value, `init` or the old `dst` of
+# `scatter!`, is one of the tied values: it counts as one more, though only `scatter!`
+# passes it a gradient.
+extremum_ties(dst, src, idx) = src .== gather(dst, idx; checkbounds = false)
+
+# The number of tied values for each destination, at least 1 so that it can divide: a
+# destination no index reaches, or a `NaN` one, has none.
+function extremum_tie_counts(dst, tied, idx, start_tied)
+    # `Int32` for backends without 64-bit atomics, as in the `mean` gradient
+    counts = fill!(similar(dst, Int32), 0)
+    counts .+= start_tied
+    scatter!(+, counts, Int32.(tied), idx; checkbounds = false)
+    return max.(counts, one(Int32))
+end
+
+function ∇extremum_src(Δ, dst, src, idx, start_tied)
+    tied = extremum_ties(dst, src, idx)
+    counts = extremum_tie_counts(dst, tied, idx, start_tied)
+    return tied .* gather(Δ, idx; checkbounds = false) ./ gather(counts, idx; checkbounds = false)
+end
+
+init_tied(init, dst) = dst .== convert(eltype(dst), init)
+init_tied(::Nothing, dst) = false
 
 function ∇scatter_src(
     op::Union{typeof(*),typeof(/)}, Δ, dst,
@@ -327,6 +358,10 @@ function ∇scatter_src(
 end
 
 ∇scatter_src(op, Δ, dst, src, idx) = ∇scatter_src(op, unthunk(Δ), dst, src, idx)
+# `init` only matters for `max` and `min`, where it can tie with the sources
+∇scatter_src(op, Δ, dst, src, idx, init) = ∇scatter_src(op, Δ, dst, src, idx)
+∇scatter_src(::Union{typeof(max),typeof(min)}, Δ, dst, src, idx, init) =
+    ∇extremum_src(unthunk(Δ), dst, src, idx, init_tied(init, dst))
 
 function rrule(::typeof(scatter!), op, dst::AbstractArray, src::AbstractArray, idx::AbstractArray;
                checkbounds::Bool = true)
@@ -346,6 +381,6 @@ scale_init(::Union{typeof(*),typeof(/)}, init::Number, Δsrc) = convert(eltype(�
 
 function rrule(::typeof(scatter), op, src::AbstractArray, idx::AbstractArray; init = nothing, kws...)
     y = scatter(op, src, idx; init, kws...)
-    scatter_pullback(Δ) = (NoTangent(), NoTangent(), scale_init(op, init, ∇scatter_src(op, unthunk(Δ), y, src, idx)), NoTangent())
+    scatter_pullback(Δ) = (NoTangent(), NoTangent(), scale_init(op, init, ∇scatter_src(op, unthunk(Δ), y, src, idx, init)), NoTangent())
     y, scatter_pullback
 end
