@@ -130,7 +130,7 @@ end
         a == softsign && continue
         @test !isnan(a(Inf32))
 
-        a in [gelu, gelu_tanh, gelu_sigmoid, gelu_erf, quick_gelu, swish, hardswish, logcosh, mish] && continue
+        a in [gelu, gelu_tanh, gelu_sigmoid, gelu_erf, quick_gelu, swish, hardswish, mish] && continue
         @test !isnan(a(-Inf32))
     end
 end
@@ -217,6 +217,22 @@ end
 end
 
 @test logcosh(1_000.0) + log(2) == 1_000.0
+
+@testset "logcosh is even" begin
+    for T in (Float16, Float32, Float64)
+        @test logcosh(T(-Inf)) === logcosh(T(Inf)) === T(Inf)
+        @test logcosh(-floatmax(T)) === logcosh(floatmax(T))
+        xs = T[0.5, 3, 20, 1000]
+        @test logcosh.(-xs) == logcosh.(xs)
+    end
+    @test logcosh(-2f38) === 2f38 - Float32(log(2))
+    @test logcosh(-1_000.0) + log(2) == 1_000.0
+    @test isnan(logcosh(-NaN))
+    @test gradient(logcosh, -Inf)[1] == -1
+    @test gradient(logcosh, -3.0)[1] ≈ tanh(-3.0)
+    @test ForwardDiff.derivative(logcosh, -3.0) ≈ tanh(-3.0)
+    @test ForwardDiff.derivative(logcosh, 0.0) == 0
+end
 
 @testset "hardsigmoid" begin
     @test hardsigmoid(0.3) == max(0,min(1,(0.3+3)/6))
