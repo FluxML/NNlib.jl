@@ -45,6 +45,13 @@ end
     batched_mul!(Cref, A, B, 2f0, 3f0)
     batched_mul!(Cg, Ag, Bg, 2f0, 3f0)
     @test Array(Cg) ≈ Cref atol=1f-3
+
+    # a destination that is a strided view is not an `MtlArray`, so it must not reach MPSGraph
+    D = randn(Float32, 3, 6, 9)
+    Dg = DEVICE(D)
+    batched_mul!(view(D, :, :, 1:2:9), A, B, 2f0, 3f0)
+    batched_mul!(view(Dg, :, :, 1:2:9), Ag, Bg, 2f0, 3f0)
+    @test Array(Dg) ≈ D atol=1f-3
 end
 
 @testset "BatchedAdjOrTrans display & conversion" begin
