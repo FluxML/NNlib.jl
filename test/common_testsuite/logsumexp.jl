@@ -34,5 +34,9 @@ function logsumexp_testsuite(Backend)
         # a slice that isn't used gets no gradient, rather than NaN
         dx = Zygote.gradient(x -> logsumexp(x; dims=1)[4], x)[1]
         @test isequal(dx[:, 1:3], zeros(Float32, 2, 3))
+        # all-finite input takes the plain `exp` path; the gradient is still `softmax`
+        xf = randn(Float32, 4, 3)
+        @test Zygote.gradient(x -> sum(logsumexp(x; dims=1)), xf)[1] ≈ softmax(xf; dims=1)
+        @test Zygote.gradient(x -> logsumexp(x), xf)[1] ≈ softmax(vec(xf)) |> x -> reshape(x, 4, 3)
     end
 end
