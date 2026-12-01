@@ -1,5 +1,5 @@
 """
-    NNlib.scan(f, x, state; dims, checkpointing=false, mincut=false) -> (y, final_state)
+    NNlib.scan(f, x, state; dims, checkpointing=false, mincut=true) -> (y, final_state)
 
 Run the recurrence `f(x_t, state) -> (y_t, next_state)` on `x` in order, where
 `x_t = selectdim(x, dims, t)`. Return the outputs stacked along `dims` and the
@@ -8,17 +8,18 @@ slice. Each `y_t` must be an array with those axes. An empty time axis throws an
 `ArgumentError`.
 
 With a ChainRules reverse-mode AD system such as Zygote, `checkpointing=true`
-saves the state every `isqrt(size(x, dims))` steps, and a positive integer sets
-the interval explicitly. The pullback recomputes each block from its saved state,
+saves the state every `isqrt(size(x, dims))` steps, and a positive integer `n`
+saves it every `n` steps. The pullback recomputes each block from its saved state,
 so `f` must be deterministic and must leave its inputs unmodified. By default,
 the pullback saves the intermediate values for all steps.
 
 Reactant traces the recurrence as a loop. The state must keep the same structure
 and array shapes after the first step. `checkpointing=true` uses Reactant's automatic
-checkpointing, and an integer is forwarded as `Reactant.Periodic(n)` on versions
-that support it. You can also pass a strategy such as `Reactant.Binomial(budget)`.
-`mincut` enables Reactant's min-cut optimization for the reverse pass and has no
-effect on other backends.
+checkpointing, and an integer `n` also checkpoints every `n` steps, as
+`Reactant.Periodic(n)` on versions that have it. When `x` is a Reactant array, you can
+also pass a strategy such as `Reactant.Binomial(budget)`. With `mincut=true`, the
+default of `Reactant.@trace`, Enzyme chooses by a min-cut which values of the loop body
+to cache for the reverse pass and which to recompute. It has no effect on other backends.
 
 # Examples
 
@@ -39,7 +40,7 @@ julia> state
 ```
 """
 Base.@constprop :aggressive function scan(f, x::AbstractArray, state; dims::Integer,
-                                         checkpointing=false, mincut::Bool=false)
+                                         checkpointing=false, mincut::Bool=true)
     times = _scan_times(x, dims)
     _scan_checkpoint_period(checkpointing, length(times))
     return _scan_steps((x_t, carry, _) -> f(x_t, carry), x, state, Val(Int(dims)), times)
@@ -97,7 +98,7 @@ function _scan_step_rrule(cfg, f, x_t, state)
 end
 
 function rrule(cfg::RuleConfig{>:HasReverseMode}, ::typeof(scan), f, x::AbstractArray, state;
-               dims::Integer, checkpointing=false, mincut::Bool=false)
+               dims::Integer, checkpointing=false, mincut::Bool=true)
     times = _scan_times(x, dims)
     dim = Int(dims)
     nsteps = length(times)

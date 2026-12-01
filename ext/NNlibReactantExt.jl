@@ -4,7 +4,7 @@ using NNlib: NNlib
 using Reactant: Reactant, AnyTracedRArray, TracedRArray, TracedRNumber
 using Statistics: mean, var
 
-function NNlib.scan(f, x::AnyTracedRArray, state; dims::Integer, checkpointing=false, mincut::Bool=false)
+function NNlib.scan(f, x::AnyTracedRArray, state; dims::Integer, checkpointing=false, mincut::Bool=true)
     nsteps = length(NNlib._scan_times(x, dims))
     checkpointing = _scan_checkpointing(checkpointing)
     dim = Val(Int(dims))

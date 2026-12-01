@@ -9,8 +9,8 @@ using Zygote: Zygote
         h = tanh.(x_t .+ h .+ c)
         return h, (h, c .+ h)
     end
-    function run_scan(x, h, c, checkpointing; mincut=false)
-        return NNlib.scan(cell, view(x, :, 2:size(x, 2), :), (h, c); dims=2, checkpointing, mincut)
+    function run_scan(x, h, c, checkpointing; kws...)
+        return NNlib.scan(cell, view(x, :, 2:size(x, 2), :), (h, c); dims=2, checkpointing, kws...)
     end
     x = randn(rng, Float32, 2, 8, 2) ./ 4
     h, c = zeros(Float32, 2, 2), ones(Float32, 2, 2) ./ 10
@@ -27,14 +27,14 @@ using Zygote: Zygote
     hlo = sprint(show, Reactant.@code_hlo optimize="enzyme-batch" run_scan(rx, rh, rc, checkpointing))
     @test count("stablehlo.while", hlo) == 1
     @test occursin("enable_checkpointing", hlo)
-    @test occursin(r"disable_min_?cut", hlo)
+    @test !occursin(r"disable_min_?cut", hlo)
     if checkpointing === 2
         @test occursin("checkpoint_period = 2", hlo)
     end
 
     strategy = isdefined(Reactant, :Binomial) ? Reactant.Binomial(2) : true
-    hlo = sprint(show, Reactant.@code_hlo optimize="enzyme-batch" run_scan(rx, rh, rc, strategy; mincut=true))
-    @test !occursin(r"disable_min_?cut", hlo)
+    hlo = sprint(show, Reactant.@code_hlo optimize="enzyme-batch" run_scan(rx, rh, rc, strategy; mincut=false))
+    @test occursin(r"disable_min_?cut", hlo)
     if strategy !== true
         @test occursin("binomial_checkpointing", hlo)
     end
