@@ -4,6 +4,49 @@ using Reactant: Reactant, @jit
 using Enzyme: Enzyme
 using Zygote: Zygote
 
+@testset "Reactant: scan" begin
+    function cell(x_t, (h, c))
+        h = tanh.(x_t .+ h .+ c)
+        return h, (h, c .+ h)
+    end
+    function run_scan(x, h, c, checkpointing; kws...)
+        return NNlib.scan(cell, view(x, :, 2:size(x, 2), :), (h, c); dims=2, checkpointing, kws...)
+    end
+    x = randn(rng, Float32, 2, 8, 2) ./ 4
+    h, c = zeros(Float32, 2, 2), ones(Float32, 2, 2) ./ 10
+    rx, rh, rc = Reactant.to_rarray.((x, h, c))
+    checkpointing = isdefined(Reactant, :Periodic) ? 2 : true
+
+    y, state = run_scan(x, h, c, checkpointing)
+    ry, rstate = @jit run_scan(rx, rh, rc, checkpointing)
+    @test Array(ry) ≈ y
+    @test all(isapprox.(map(Array, rstate), state))
+    @test Array(rh) == h
+    @test Array(rc) == c
+
+    hlo = sprint(show, Reactant.@code_hlo optimize="enzyme-batch" run_scan(rx, rh, rc, checkpointing))
+    @test count("stablehlo.while", hlo) == 1
+    @test occursin("enable_checkpointing", hlo)
+    @test !occursin(r"disable_min_?cut", hlo)
+    if checkpointing === 2
+        @test occursin("checkpoint_period = 2", hlo)
+    end
+
+    strategy = isdefined(Reactant, :Binomial) ? Reactant.Binomial(2) : true
+    hlo = sprint(show, Reactant.@code_hlo optimize="enzyme-batch" run_scan(rx, rh, rc, strategy; mincut=false))
+    @test occursin(r"disable_min_?cut", hlo)
+    if strategy !== true
+        @test occursin("binomial_checkpointing", hlo)
+    end
+
+    function loss(x, h, c)
+        y, (h, c) = run_scan(x, h, c, checkpointing)
+        return sum(abs2, y) + sum(abs2, h) + sum(c)
+    end
+    grad(x, h, c) = Enzyme.gradient(Enzyme.Reverse, Enzyme.Const(loss), x, h, c)
+    @test all(isapprox.(map(Array, @jit(grad(rx, rh, rc))), Zygote.gradient(loss, x, h, c)))
+end
+
 # Reactant traces `BFloat16` as `TracedRNumber{BFloat16}`, for which `NNlibReactantExt`
 # keeps the half-precision contract of the untraced functions.
 @testset "Reactant: half precision" begin
