@@ -55,6 +55,12 @@ NNlib.rotary_embedding_table
 NNlib.apply_rotary_embedding
 ```
 
+## Recurrences
+
+```@docs
+NNlib.scan
+```
+
 ## State-space and linear-attention layers
 
 The sequence mixing of the layers that carry a state along the sequence, as Mamba-2 and
