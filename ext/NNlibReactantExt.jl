@@ -1,8 +1,57 @@
 module NNlibReactantExt
 
 using NNlib: NNlib
-using Reactant: Reactant, AnyTracedRArray, TracedRNumber
+using Reactant: Reactant, AnyTracedRArray, TracedRArray, TracedRNumber
 using Statistics: mean, var
+
+function NNlib.scan(f, x::AnyTracedRArray, state; dims::Integer, checkpointing=false, mincut::Bool=false)
+    nsteps = length(NNlib._scan_times(x, dims))
+    checkpointing = _scan_checkpointing(checkpointing)
+    dim = Val(Int(dims))
+    x = Reactant.materialize_traced_array(x)
+    y_first, state = f(_scan_slice(x, dim, 1), state)
+    shape = map(length, NNlib._scan_output_axes(y_first, Int(dims), nsteps))
+    y_first = Reactant.promote_to(TracedRArray, y_first)
+    y = _scan_update(similar(y_first, shape), y_first, dim, 1)
+    if nsteps > 1
+        Reactant.@trace checkpointing = checkpointing mincut = mincut for t in 2:nsteps
+            y_t, state = f(_scan_slice(x, dim, t), state)
+            y = _scan_update(y, y_t, dim, t)
+        end
+    end
+    return y, state
+end
+
+_scan_starts(::Val{D}, t, ::Val{N}) where {D,N} = collect(ntuple(i -> i == D ? t : 1, Val(N)))
+
+function _scan_slice(x::TracedRArray{T,N}, dim::Val{D}, t) where {T,N,D}
+    shape = collect(Base.setindex(size(x), 1, D))
+    return dropdims(Reactant.Ops.dynamic_slice(x, _scan_starts(dim, t, Val(N)), shape); dims=D)
+end
+
+function _scan_update(y::TracedRArray{T,N}, y_t, dim::Val{D}, t) where {T,N,D}
+    shape = map(length, NNlib._scan_output_axes(y_t, D, 1))
+    shape == Base.setindex(size(y), 1, D) ||
+        throw(DimensionMismatch("scan step outputs must have a consistent shape"))
+    update = Reactant.promote_to(TracedRArray{T}, reshape(y_t, shape))
+    return Reactant.Ops.dynamic_update_slice(y, update, _scan_starts(dim, t, Val(N)))
+end
+
+_scan_checkpointing(checkpointing::Bool) = checkpointing
+
+function _scan_checkpointing(checkpointing::Integer)
+    checkpointing > 0 || throw(ArgumentError("checkpointing must be a positive integer"))
+    isdefined(Reactant, :Periodic) ||
+        throw(ArgumentError("integer checkpointing requires Reactant.Periodic support"))
+    return Reactant.Periodic(Int(checkpointing))
+end
+
+@static if isdefined(Reactant, :Periodic)
+    _scan_checkpointing(checkpointing::Reactant.Periodic) = checkpointing
+end
+@static if isdefined(Reactant, :Binomial)
+    _scan_checkpointing(checkpointing::Reactant.Binomial) = checkpointing
+end
 
 # Reactant traces an array of `T` as an array of `TracedRNumber{T}`. The normalization
 # functions treat half precision as they do for `T` itself: they require Float32
