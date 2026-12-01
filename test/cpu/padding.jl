@@ -171,3 +171,24 @@ end
 
     @test test_gradients(x -> pad_circular(x, (2,2,2,2)), rand(2,2,2))
 end
+
+# FluxML/NNlib.jl#924: a single dimension given as a collection, as `pad::Int` does for a 3-d array
+@testset "single dims as a collection ($pad_fn)" for pad_fn in (pad_repeat, pad_reflect, pad_symmetric, pad_circular)
+    x = reshape(Float64.(1:12), 3, 4)
+    for d in (1, 2)
+        y = pad_fn(x, (1, 2); dims = d)
+        @test pad_fn(x, (1, 2); dims = (d,)) == y
+        @test pad_fn(x, (1, 2); dims = [d]) == y
+        @test pad_fn(x, (1, 2); dims = d:d) == y
+        @test pad_fn(x, (1, 2); dims = Int32(d)) == y
+        @test pad_fn(x, 1; dims = (d,)) == pad_fn(x, 1; dims = d) == pad_fn(x, (1, 1); dims = d)
+    end
+    @test_throws ArgumentError pad_fn(x, (1, 1); dims = (1, 2))
+    @test_throws ArgumentError pad_fn(x, (1, 1); dims = ())
+
+    x3 = reshape(Float64.(1:8), 4, 1, 2)   # (width, channel, batch)
+    y = pad_fn(x3, 1)
+    @test size(y) == (6, 1, 2)
+    @test y == pad_fn(x3, (1, 1); dims = 1)
+    @test test_gradients(x -> pad_fn(x, 2), rand(4, 1, 2))
+end

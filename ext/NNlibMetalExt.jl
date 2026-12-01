@@ -1,10 +1,11 @@
 module NNlibMetalExt
 
 
-using Metal: Metal, MtlArray, MtlDeviceArray
+using Metal: Metal, MtlArray, MtlDeviceArray, MPSGraphs
 using NNlib: NNlib, BatchedAdjoint, BatchedTranspose, BatchedAdjOrTrans,
              batched_transpose, batched_adjoint, batched_mul_generic!
 using Adapt: adapt, WrappedArray
+using BFloat16s: BFloat16
 
 # Atomix's Metal atomics only support a subset of reduction ops: they raise a
 # compile-time error for float `max`/`min` and silently no-op for `*`/`/`. Route
@@ -22,11 +23,12 @@ end
 # `_batched_gemm!` is reached, NNlib's stride analysis has reduced each strided
 # operand to a plain `MtlArray` plus a BLAS-style transpose flag (`transA`/`transB`).
 #
-# `MPSGraphs.matmul!` (Metal ≥ 1.12) natively handles 3D (batched) inputs and
-# transposition, but only for real `Float16`/`Float32`, and only when the batch
-# dimensions match (it cannot broadcast a size-1 batch). Everything else — complex
-# eltypes, batch broadcasting, or operands that did not reduce to a plain `MtlArray`
-# — is routed through NNlib's generic per-slice `mul!`, which stays correct.
+# `MPSGraphs.matmul!` (Metal ≥ 1.12) natively handles 3D (batched) inputs, transposition
+# and conjugation. `MPSGraphs.supports` tells whether it accepts a call, which depends on
+# the Metal version: the operands must be plain `MtlArray`s of a supported eltype, and
+# Metal 1.12 cannot broadcast a size-1 batch. Everything else — such as operands that did
+# not reduce to a plain `MtlArray` (including a destination that is a strided view) — is
+# routed through NNlib's generic per-slice `mul!`, which stays correct.
 
 # Re-apply a BLAS transpose flag as the lazy batched wrapper understood by
 # `batched_mul_generic!`.
@@ -34,14 +36,30 @@ _rewrap_batched(t::Char, X) = t == 'N' ? X : t == 'T' ? batched_transpose(X) : b
 
 function NNlib._batched_gemm!(::Type{<:MtlArray}, transA::Char, transB::Char,
                               α::Number, A, B, β::Number, C)
-    if eltype(C) <: Union{Float16, Float32} && A isa MtlArray && B isa MtlArray &&
-            size(A, 3) == size(C, 3) && size(B, 3) == size(C, 3)
-        Metal.MPSGraphs.matmul!(C, A, B, α, β; tA=transA, tB=transB)
+    if MPSGraphs.supports(MPSGraphs.matmul!, C, A, B, α, β; tA=transA, tB=transB)
+        MPSGraphs.matmul!(C, A, B, α, β; tA=transA, tB=transB)
     else
         batched_mul_generic!(C, _rewrap_batched(transA, A), _rewrap_batched(transB, B), α, β)
     end
     return C
 end
+
+# NNlib only tries a single gemm call for `BlasFloat`s, and multiplies every other eltype
+# slice by slice. Send them all through the same stride analysis instead, so that
+# `_batched_gemm!` above gets to ask Metal whether it can do the multiplication.
+function NNlib._batched_mul(::Type{<:MtlArray{T}}, A, B) where {T}
+    C = similar(A, T, (size(A, 1), size(B, 2), max(size(A, 3), size(B, 3))))
+    return NNlib.batched_mul!(C, NNlib._copy_if_faster(A), NNlib._copy_if_faster(B))
+end
+
+# `α` and `β` must promote to this type for the single call to be tried. Half precision
+# takes `Float32` coefficients too, as `MPSGraphs.matmul!` converts them to the eltype.
+_scalar_type(::Type{T}) where {T} = T
+_scalar_type(::Type{<:Union{Float16, BFloat16}}) = Float32
+
+# Arrays of different eltypes do not match `MtlArray{T}`, and keep NNlib's generic method.
+NNlib._batched_mul!(::Type{DT}, C, A, B, α::Number, β::Number) where {T, DT<:MtlArray{T}} =
+    NNlib._batched_try_gemm!(DT, C, A, B, α, β, _scalar_type(T))
 
 # Pretty-printing and conversion of a batched adjoint/transpose of an `MtlArray`,
 # mirroring `NNlibCUDAExt`: route through the CPU to avoid scalar indexing.
