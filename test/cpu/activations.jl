@@ -240,6 +240,14 @@ end
         @test d2(T(-3)) ≈ sech(T(-3))^2
         @test d2(T(3)) ≈ sech(T(3))^2
     end
+    # complex input: `cosh` is even on ℂ, so the same reflection applies
+    for T in (Float32, Float64)
+        @test logcosh(Complex{T}(-Inf, 0.5)) === Complex{T}(Inf, -0.5)
+        @test logcosh(Complex{T}(Inf, 0.5)) === Complex{T}(Inf, 0.5)
+        zs = Complex{T}[0.3 + 0.7im, -2 + 1.5im, 5 - 3im, -40 + 0.2im]
+        @test logcosh.(-zs) ≈ logcosh.(zs)
+        @test exp.(logcosh.(zs[1:3])) ≈ cosh.(zs[1:3])
+    end
 end
 
 @testset "hardsigmoid" begin

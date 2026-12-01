@@ -902,12 +902,8 @@ julia> lineplot(-5, 5, logcosh, height=7)
           ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀x⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀           
 ```
 """
-@inline logcosh(x) = x + softplus(-2x) - oftf(x, log2)
-# `logcosh` is even. For real `x`, work with `|x|`: on the negative side `x + softplus(-2x)`
-# is `-Inf + Inf` at `-Inf`, and `-2x` overflows for large `|x|`. Use `ifelse` rather than
-# `abs` so that `-0.0` takes the `x` branch: `abs` flips the sign of the partials at `-0.0`,
-# which breaks nested ForwardDiff (second derivative `-1` instead of `1`).
-@inline logcosh(x::Real) = (a = ifelse(x < zero(x), -x, x); a + softplus(-2a) - oftf(x, log2))
+# `cosh` is even (on ℂ too): reflect into `real(x) >= 0` so `-Inf` and large negative `x` don't overflow.
+@inline logcosh(x) = (a = ifelse(real(x) < 0, -x, x); a + softplus(-2a) - oftf(x, log2))
 
 const log2 = log(2)
 
