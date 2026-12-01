@@ -93,18 +93,26 @@ function rrule(::typeof(causal_conv), xs::AbstractArray{<:Any,3}, w::AbstractMat
     function causal_conv_pullback(Δ)
         Δ = unthunk(Δ)
         K, n = size(w, 1), size(Δ, 2)
-        # the input `j` taps the outputs `j - K + 1` to `j`, with the filter reversed. The
-        # buffers take the type of the products, e.g. dual numbers of a `Δ` under
-        # `Zygote.hessian`, and `conj` makes the gradients right for complex numbers.
-        dxs = shifted_sum!(similar(xs, promote_type(eltype(Δ), eltype(w))), conj.(w[end:-1:1, :]),
+        # the input `j` taps the outputs `j - K + 1` to `j`, with the filter reversed. `conj`
+        # makes the gradients right for complex numbers, and is free for real `w`.
+        dxs = shifted_sum!(similar(xs, grad_eltype(xs, Δ, w)), conj(w[end:-1:1, :]),
                            pad_zeros(Δ, (K - 1, K - 1); dims=2), Val(K))
-        dw = similar(w, promote_type(eltype(Δ), eltype(xs)))
+        dw = similar(w, grad_eltype(w, Δ, xs))
         for j in 1:K
             view(dw, j, :) .= vec(sum(Δ .* conj.(view(xs, :, j:(j + n - 1), :)); dims=(2, 3)))
         end
         return NoTangent(), ProjectTo(xs)(dxs), ProjectTo(w)(dw)
     end
     return y, causal_conv_pullback
+end
+
+# The element type of the gradient buffer for `x`, made from products of `Δ` and `other`. For
+# ordinary real floats this is `eltype(x)`, as the gradient is projected onto it anyway (e.g.
+# `Float16` activations with `Float32` weights keep a `Float16` buffer). Otherwise it is the
+# type of the products, e.g. dual numbers of a `Δ` under `Zygote.hessian`, or complex numbers.
+function grad_eltype(x, Δ, other)
+    T = promote_type(eltype(Δ), eltype(other))
+    return eltype(x) <: AbstractFloat && T <: AbstractFloat ? eltype(x) : T
 end
 
 # `y = sum(w[j, :] .* x[:, j:(j + size(y, 2) - 1), :] for j in 1:K)`, in one broadcast.

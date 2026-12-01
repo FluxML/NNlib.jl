@@ -118,4 +118,23 @@ function causal_conv1d_testsuite(Backend)
         fx = x -> sum(abs2, NNlib.causal_conv1d(x, wr)[1])
         @test Zygote.hessian(fx, xr) ≈ ForwardDiff.hessian(fx, xr)
     end
+
+    # the gradient buffers keep the element type of the argument when only the precision of
+    # real floats differs, and are promoted for dual or complex numbers
+    @testset "gradient buffer types" begin
+        x16, w32 = randn(rng, Float16, 3, 5, 2), randn(rng, Float32, 4, 3)
+        Δ32 = randn(rng, Float32, 3, 2, 2)
+        @test NNlib.grad_eltype(x16, Δ32, w32) == Float16
+        @test NNlib.grad_eltype(w32, Δ32, x16) == Float32
+        @test NNlib.grad_eltype(x16, ComplexF32.(Δ32), w32) == ComplexF32
+        @test NNlib.grad_eltype(x16, Δ32, ComplexF32.(w32)) == ComplexF32
+        D = ForwardDiff.Dual{Nothing,Float32,1}
+        @test NNlib.grad_eltype(x16, D.(Δ32), w32) == D
+        l16(x, w) = sum(abs2, NNlib.causal_conv1d(x, w)[1])
+        gx, gw = Zygote.gradient(l16, device(x16), device(w32))
+        @test eltype(gx) == Float16 && eltype(gw) == Float32
+        gx32, gw32 = Zygote.gradient(l16, Float32.(x16), w32)
+        @test cpu(gx) ≈ gx32 rtol=1f-2
+        @test cpu(gw) ≈ gw32 rtol=1f-3
+    end
 end
