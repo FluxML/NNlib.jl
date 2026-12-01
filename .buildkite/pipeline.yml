@@ -102,21 +102,6 @@ steps:
           - "true"
 
 
-  - label: "Benchmarks"
-    plugins:
-      - JuliaCI/julia#v1:
-          version: 1
-    env:
-      JULIA_NUM_THREADS: 4
-    command:
-      - julia --project=benchmark/others -e 'using Pkg; Pkg.develop(PackageSpec(path=pwd())); Pkg.instantiate()'
-      - julia --project=benchmark/others benchmark/others/runbenchmarks.jl
-      - printf '%b\n' "$(cat benchmark/others/report.md)" | buildkite-agent annotate --style 'info'
-    agents:
-      queue: "cuda"
-    if: build.pull_request.labels includes "benchmark"
-    timeout_in_minutes: 30
-
   - label: ":julia: Julia {{matrix.julia}} - Metal GPU - Enzyme {{matrix.enzyme}}"
     command:
       # Add the GPU backend to test/Project.toml [deps], then `update` (not `resolve`)
