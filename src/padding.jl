@@ -159,6 +159,15 @@ function rrule(::typeof(pad_constant), x::AbstractArray{T,N},
 end
 
 
+# The one dimension padded by a 2-tuple `pad`. Besides an `Int`, `dims` may be a collection
+# with a single dimension, e.g. `pad_reflect(x, 1)` on a 3-d array passes `dims = 1:1`.
+single_pad_dim(dims::Integer) = Int(dims)
+function single_pad_dim(dims)
+  length(dims) == 1 ||
+    throw(ArgumentError("The number of dims should be equal to the number of padding dimensions"))
+  return Int(only(dims))
+end
+
 """
     pad_repeat(x, pad::Tuple; [dims])
     pad_repeat(x, pad::Int; [dims])
@@ -207,8 +216,8 @@ end
 # `dims` is forwarded as a `Val` so that `selectdim` and `cat` have a
 # compile-time-constant dimension and the method stays type-stable (see #702).
 @inline function pad_repeat(x::AbstractArray{F,N}, pad::NTuple{2,Int};
-                    dims::Int = 1) where {F,N}
-  return _pad_repeat(x, pad, Val(dims))
+                    dims = 1) where {F,N}
+  return _pad_repeat(x, pad, Val(single_pad_dim(dims)))
 end
 
 function _pad_repeat(x::AbstractArray{F,N}, pad::NTuple{2,Int},
@@ -279,9 +288,9 @@ end
 # through `stft` (see https://github.com/FluxML/NNlib.jl/issues/702). The
 # `@inline` lets a literal `dims` keyword constant-propagate into `Val(dims)`.
 @inline function pad_reflect(
-  x::AbstractArray{F,N}, pad::NTuple{2,Int}; dims::Int = 1,
+  x::AbstractArray{F,N}, pad::NTuple{2,Int}; dims = 1,
 ) where {F,N}
-  return _pad_reflect(x, pad, Val(dims))
+  return _pad_reflect(x, pad, Val(single_pad_dim(dims)))
 end
 
 function _pad_reflect(
@@ -344,9 +353,9 @@ end
 # `dims` is forwarded as a `Val` so that `selectdim` and `cat` have a
 # compile-time-constant dimension and the method stays type-stable (see #702).
 @inline function pad_symmetric(
-  x::AbstractArray{F,N}, pad::NTuple{2,Int}; dims::Int = 1,
+  x::AbstractArray{F,N}, pad::NTuple{2,Int}; dims = 1,
 ) where {F,N}
-  return _pad_symmetric(x, pad, Val(dims))
+  return _pad_symmetric(x, pad, Val(single_pad_dim(dims)))
 end
 
 function _pad_symmetric(
@@ -411,8 +420,8 @@ end
 # `dims` is forwarded as a `Val` so that `selectdim` and `cat` have a
 # compile-time-constant dimension and the method stays type-stable (see #702).
 @inline function pad_circular(x::AbstractArray{F,N}, pad::NTuple{2,Int};
-                     dims::Int = 1) where {F,N}
-  return _pad_circular(x, pad, Val(dims))
+                     dims = 1) where {F,N}
+  return _pad_circular(x, pad, Val(single_pad_dim(dims)))
 end
 
 function _pad_circular(x::AbstractArray{F,N}, pad::NTuple{2,Int},

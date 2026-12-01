@@ -56,10 +56,12 @@ function batched_mul(x::AbstractArray{T1,N}, y::AbstractArray{T2,N}) where {T1,T
 function batched_mul(A::AbstractArray{T1, 3}, B::AbstractArray{T2, 3}) where {T1, T2}
     size(A, 3) == size(B, 3) || size(A, 3) == 1 || size(B, 3) == 1 ||
         throw(DimensionMismatch("batch size mismatch: A != B"))
-    _batched_mul(storage_typejoin(A, B), A, B)
+    return _bilinear(_batched_mul, A, B)
 end
 
 const ⊠ = batched_mul
+
+_batched_mul(A, B) = _batched_mul(storage_typejoin(A, B), A, B)
 
 function _batched_mul(::Type, A, B)
     T = promote_type(eltype(A), eltype(B))

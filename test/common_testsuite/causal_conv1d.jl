@@ -81,4 +81,60 @@ function causal_conv1d_testsuite(Backend)
         @test test_gradients((x, w, bias, state) -> conv_and_state(x, w, bias, state; lengths=[3, 7]),
                              x, w, bias, state; test_gpu, compare=AutoZygote())
     end
+
+    # FluxML/NNlib.jl#929: the pullback conjugates for complex numbers, and keeps the dual
+    # numbers of `Zygote.hessian`; the generic path on the CPU
+    !test_gpu && @testset "complex numbers and second derivatives" begin
+        # the gradient of a real loss for a complex array, ∂/∂re + im * ∂/∂im, by central differences
+        function fd_grad(f, z; h = 1e-6)
+            g = similar(z, ComplexF64)
+            for i in eachindex(z)
+                e = zero(z); e[i] = 1
+                g[i] = complex((f(z + h * e) - f(z - h * e)) / 2h,
+                               (f(z + im * h * e) - f(z - im * h * e)) / 2h)
+            end
+            return eltype(z) <: Real ? real(g) : g
+        end
+        x, w = randn(rng, ComplexF64, 3, 5, 2), randn(rng, ComplexF64, 4, 3)
+        bias, state = randn(rng, ComplexF64, 3), randn(rng, ComplexF64, 3, 3, 2)
+        loss(x, w, bias, state) = sum(abs2, NNlib.causal_conv1d(x, w; bias, state)[1])
+        args = (x, w, bias, state)
+        grads = Zygote.gradient(loss, args...)
+        for i in 1:4
+            fi = a -> loss(ntuple(j -> j == i ? a : args[j], 4)...)
+            @test grads[i] ≈ fd_grad(fi, args[i]) atol=1e-6
+        end
+        # real `x` with complex `w`, and the other way around
+        xr, wr = randn(rng, 3, 5, 2), randn(rng, 4, 3)
+        l(x, w) = sum(abs2, NNlib.causal_conv1d(x, w)[1])
+        for (a, b) in ((xr, w), (x, wr))
+            ga, gb = Zygote.gradient(l, a, b)
+            @test eltype(ga) == eltype(a) && eltype(gb) == eltype(b)
+            @test ga ≈ fd_grad(a -> l(a, b), a) atol=1e-6
+            @test gb ≈ fd_grad(b -> l(a, b), b) atol=1e-6
+        end
+        fw = w -> sum(abs2, NNlib.causal_conv1d(xr, w)[1])
+        @test Zygote.hessian(fw, wr) ≈ ForwardDiff.hessian(fw, wr)
+        fx = x -> sum(abs2, NNlib.causal_conv1d(x, wr)[1])
+        @test Zygote.hessian(fx, xr) ≈ ForwardDiff.hessian(fx, xr)
+    end
+
+    # the gradient buffers keep the element type of the argument when only the precision of
+    # real floats differs, and are promoted for dual or complex numbers
+    @testset "gradient buffer types" begin
+        x16, w32 = randn(rng, Float16, 3, 5, 2), randn(rng, Float32, 4, 3)
+        Δ32 = randn(rng, Float32, 3, 2, 2)
+        @test NNlib.grad_eltype(x16, Δ32, w32) == Float16
+        @test NNlib.grad_eltype(w32, Δ32, x16) == Float32
+        @test NNlib.grad_eltype(x16, ComplexF32.(Δ32), w32) == ComplexF32
+        @test NNlib.grad_eltype(x16, Δ32, ComplexF32.(w32)) == ComplexF32
+        D = ForwardDiff.Dual{Nothing,Float32,1}
+        @test NNlib.grad_eltype(x16, D.(Δ32), w32) == D
+        l16(x, w) = sum(abs2, NNlib.causal_conv1d(x, w)[1])
+        gx, gw = Zygote.gradient(l16, device(x16), device(w32))
+        @test eltype(gx) == Float16 && eltype(gw) == Float32
+        gx32, gw32 = Zygote.gradient(l16, Float32.(x16), w32)
+        @test cpu(gx) ≈ gx32 rtol=1f-2
+        @test cpu(gw) ≈ gw32 rtol=1f-3
+    end
 end
