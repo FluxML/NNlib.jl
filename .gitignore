@@ -13,8 +13,6 @@ deps.jl
 .vscode/
 Manifest*.toml
 benchmark/*.json
-benchmark/others/*.json
-benchmark/others/report.md
 uv.lock
 .python-version
 

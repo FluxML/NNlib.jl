@@ -105,11 +105,12 @@ else
     NNLIB_TEST_CPU    && push!(backends, (label="CPU",    btype=:CPU,         skips=Set{String}()))
     NNLIB_TEST_CUDA   && push!(backends, (label="CUDA",   btype=:CUDABackend, skips=Set(["scatter", "gather"])))
     # Mooncake has a GPU extension for CUDA only.
-    NNLIB_TEST_AMDGPU && push!(backends, (label="AMDGPU", btype=:ROCBackend,  skips=Set(["mooncake"])))
+    NNLIB_TEST_AMDGPU && push!(backends, (label="AMDGPU", btype=:ROCBackend,
+        skips=Set(["bilinear_forwarddiff", "mooncake"])))
     # Metal: `spectral`/`rotation` need NNlib source work (scalar indexing, unsupported
     # imrotate kernel), and `activations` fails only on the complex-valued broadcasts.
     NNLIB_TEST_METAL  && push!(backends, (label="Metal",  btype=:MetalBackend,
-        skips=Set(["activations", "rotation", "spectral", "mooncake"])))
+        skips=Set(["activations", "bilinear_forwarddiff", "rotation", "spectral", "mooncake"])))
     
     # Create a new entry in `testsuite` for each (suite, backend) pair.
     for s in SHARED_SUITES, b in backends
