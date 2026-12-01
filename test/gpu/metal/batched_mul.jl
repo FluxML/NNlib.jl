@@ -35,6 +35,18 @@
                   checkgrad=false)
 end
 
+@testset "batched_mul ComplexF32" begin
+    # complex takes the MPSGraph call too, where the adjoint is its conjugating 'C' flag
+    A, B = randn(ComplexF32, 4, 3, 5), randn(ComplexF32, 4, 6, 5)
+    @test gputest(DEVICE, (a, b) -> batched_mul(batched_transpose(a), b), A, B; checkgrad=false)
+    @test gputest(DEVICE, (a, b) -> batched_mul(batched_adjoint(a), b), A, B; checkgrad=false)
+    @test gputest(DEVICE, (a, b) -> batched_mul(batched_adjoint(a), batched_adjoint(b)),
+                  A, randn(ComplexF32, 6, 4, 5); checkgrad=false)
+    α, β = 2f0 + 1f0im, 3f0 - 1f0im
+    @test gputest(DEVICE, (a, b, c) -> batched_mul!(copy(c), batched_adjoint(a), b, α, β),
+                  A, B, randn(ComplexF32, 3, 6, 5); checkgrad=false)
+end
+
 @testset "batched_mul! (5-arg, in-place)" begin
     A = randn(Float32, 3, 4, 5)
     B = randn(Float32, 4, 6, 5)

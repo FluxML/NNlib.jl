@@ -1,7 +1,7 @@
 module NNlibMetalExt
 
 
-using Metal: Metal, MtlArray, MtlDeviceArray
+using Metal: Metal, MtlArray, MtlDeviceArray, MPSGraphs
 using NNlib: NNlib, BatchedAdjoint, BatchedTranspose, BatchedAdjOrTrans,
              batched_transpose, batched_adjoint, batched_mul_generic!
 using Adapt: adapt, WrappedArray
@@ -22,12 +22,12 @@ end
 # `_batched_gemm!` is reached, NNlib's stride analysis has reduced each strided
 # operand to a plain `MtlArray` plus a BLAS-style transpose flag (`transA`/`transB`).
 #
-# `MPSGraphs.matmul!` (Metal ≥ 1.12) natively handles 3D (batched) inputs and
-# transposition, but only for real `Float16`/`Float32`, and only when the batch
-# dimensions match (it cannot broadcast a size-1 batch). Everything else — complex
-# eltypes, batch broadcasting, or operands that did not reduce to a plain `MtlArray`
-# (including a destination that is a strided view) — is routed through NNlib's generic
-# per-slice `mul!`, which stays correct.
+# `MPSGraphs.matmul!` (Metal ≥ 1.12) natively handles 3D (batched) inputs, transposition
+# and conjugation. `MPSGraphs.supports` tells whether it accepts a call, which depends on
+# the Metal version: the operands must be plain `MtlArray`s of a supported eltype, and
+# Metal 1.12 cannot broadcast a size-1 batch. Everything else — such as operands that did
+# not reduce to a plain `MtlArray` (including a destination that is a strided view) — is
+# routed through NNlib's generic per-slice `mul!`, which stays correct.
 
 # Re-apply a BLAS transpose flag as the lazy batched wrapper understood by
 # `batched_mul_generic!`.
@@ -35,9 +35,8 @@ _rewrap_batched(t::Char, X) = t == 'N' ? X : t == 'T' ? batched_transpose(X) : b
 
 function NNlib._batched_gemm!(::Type{<:MtlArray}, transA::Char, transB::Char,
                               α::Number, A, B, β::Number, C)
-    if eltype(C) <: Union{Float16, Float32} && A isa MtlArray && B isa MtlArray &&
-            C isa MtlArray && size(A, 3) == size(C, 3) && size(B, 3) == size(C, 3)
-        Metal.MPSGraphs.matmul!(C, A, B, α, β; tA=transA, tB=transB)
+    if MPSGraphs.supports(MPSGraphs.matmul!, C, A, B, α, β; tA=transA, tB=transB)
+        MPSGraphs.matmul!(C, A, B, α, β; tA=transA, tB=transB)
     else
         batched_mul_generic!(C, _rewrap_batched(transA, A), _rewrap_batched(transB, B), α, β)
     end
