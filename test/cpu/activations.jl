@@ -232,6 +232,14 @@ end
     @test gradient(logcosh, -3.0)[1] ≈ tanh(-3.0)
     @test ForwardDiff.derivative(logcosh, -3.0) ≈ tanh(-3.0)
     @test ForwardDiff.derivative(logcosh, 0.0) == 0
+    # second derivative is `sech(x)^2`, which is `1` at both signed zeros
+    d2(x) = ForwardDiff.derivative(t -> ForwardDiff.derivative(logcosh, t), x)
+    for T in (Float32, Float64)
+        @test d2(zero(T)) === one(T)
+        @test d2(-zero(T)) === one(T)
+        @test d2(T(-3)) ≈ sech(T(-3))^2
+        @test d2(T(3)) ≈ sech(T(3))^2
+    end
 end
 
 @testset "hardsigmoid" begin
