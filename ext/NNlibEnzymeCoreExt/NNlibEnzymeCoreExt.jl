@@ -248,16 +248,20 @@ function EnzymeRules.reverse(config,
         dsrcs = (dsrcs,)
     end
 
+    # the tie counts of `max`/`min` don't depend on the seed: find them once for all lanes
+    extra = op.val isa Union{typeof(max),typeof(min)} ?
+        (NNlib.scatter!_tie_counts(dst_old, dst_val, src_val, cache_idx),) : ()
+
     for (ddst, dsrc) in zip(ddsts, dsrcs)
         if !(typeof(dst) <: EnzymeCore.Const) && ddst !== dst.val
 
             if !(typeof(src) <: EnzymeCore.Const) && dsrc !== src.val
-                dsrc .+= NNlib.∇scatter!_src(op.val, ddst, dst_old, dst_val, src_val, cache_idx)
+                dsrc .+= NNlib.∇scatter!_src(op.val, ddst, dst_old, dst_val, src_val, cache_idx, extra...)
             end
 
             # after dsrc, which reads the same seed; the other ops pass the seed through
             if dst_old !== nothing
-                ddst .= NNlib.∇scatter!_dst(op.val, ddst, dst_old, dst_val, src_val, cache_idx)
+                ddst .= NNlib.∇scatter!_dst(op.val, ddst, dst_old, dst_val, src_val, cache_idx, extra...)
             end
 
         end

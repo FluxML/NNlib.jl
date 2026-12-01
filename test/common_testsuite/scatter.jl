@@ -240,6 +240,28 @@ function scatter_testsuite(Backend)
             @test dd ≈ T[1/3, 1] && ds ≈ T[1/3, 1/3]
             dd, ds = gsum((d, s) -> scatter!(op, copy(d), s, device([1, 1])), T[2, 0], T[2, 1])
             @test dd == (op === max ? T[1/2, 1] : T[0, 1]) && ds == (op === max ? T[1/2, 0] : T[0, 1])
+            # more ties than `floatmax(Float16)`: the division is done in Float32
+            g16 = gsum(x -> scatter(op, x, device(ones(Int, 70_000))), ones(Float16, 70_000))[1]
+            @test eltype(g16) == Float16 && all(==(Float16(1 / 70_000)), g16)
+            # the tie counts are not differentiated, so nested AD works (as without ties)
+            f(x) = sum(abs2, scatter(op, x, [1, 1, 2]))
+            @test Zygote.gradient(x -> sum(only(Zygote.gradient(f, x))), T[2, 1, 3])[1] ==
+                  (op === max ? T[2, 0, 2] : T[0, 2, 2])
+            @test Zygote.gradient(x -> sum(only(Zygote.gradient(f, x))), T[2, 2, 3])[1] == T[1, 1, 2]
+        end
+
+        # the GPU kernel counting the ties, here on the CPU backend of KernelAbstractions
+        Backend == CPU && @testset "tie counts kernel" begin
+            for (s, i) in ((T.(rand(rng, 1:3, 2, 50)), rand(rng, 1:4, 50)),
+                           (T.(rand(rng, 1:3, 50)), rand(rng, 1:4, 50)),
+                           (T.(rand(rng, 1:3, 3, 40)), [(rand(rng, 1:2), rand(rng, 1:2)) for _ in 1:40]))
+                d = scatter(max, s, i)
+                c = NNlib.count_ties!(zeros(Int32, size(d)), d, s, i)
+                ck = NNlib.count_ties!(CPU(), zeros(Int32, size(d)), d, s, i)
+                KernelAbstractions.synchronize(CPU())
+                @test ck == c
+                @test sum(c) == count(s .== NNlib.gather(d, i))
+            end
         end
 
         # The `∂dst`/`∂src` data above is all ones for `*`/`/`, which hides the
