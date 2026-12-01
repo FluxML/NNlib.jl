@@ -140,6 +140,14 @@ types = [CuArray{Int32}, CuArray{Int64}, CuArray{Float32}, CuArray{Float64}]
         @test Array(only(gradient(f((; checkbounds = false)), src))) == Array(only(gradient(f((;)), src)))
     end
 
+    # FluxML/NNlib.jl#922: more tied sources than `floatmax(Float16)` share the gradient of
+    # their destination, the division is done in Float32
+    @testset "∂ with 70_000 ties ($T, $op)" for T in (Float16, BFloat16), op in (max, min)
+        idx = cu(ones(Int, 70_000))
+        g = Array(only(gradient(x -> sum(NNlib.scatter(op, x, idx)), CUDA.ones(T, 70_000))))
+        @test eltype(g) == T && all(==(T(1 / 70_000)), g)
+    end
+
     # Paired 16-bit atomics. Sums of small integers are exact in 16 bits, and the
     # BFloat16 rounding happens on the GPU (see bfloat16.jl).
     @testset "$T with colliding indices (#854)" for T in (Float16, BFloat16)

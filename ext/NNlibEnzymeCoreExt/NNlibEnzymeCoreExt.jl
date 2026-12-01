@@ -248,20 +248,33 @@ function EnzymeRules.reverse(config,
         dsrcs = (dsrcs,)
     end
 
-    # the tie counts of `max`/`min` don't depend on the seed: find them once for all lanes
-    extra = op.val isa Union{typeof(max),typeof(min)} ?
-        (NNlib.scatter!_tie_counts(dst_old, dst_val, src_val, cache_idx),) : ()
+    # For `max`/`min` the tie masks and counts don't depend on the seed: find them once for
+    # all lanes, then each lane divides its seed once per destination.
+    if op.val isa Union{typeof(max),typeof(min)}
+        kept = dst_old .== dst_val
+        tied, counts = NNlib.extremum_ties(dst_val, src_val, cache_idx, kept)
+        for (ddst, dsrc) in zip(ddsts, dsrcs)
+            if !(typeof(dst) <: EnzymeCore.Const) && ddst !== dst.val
+                share = NNlib.extremum_share(ddst, counts)
+                if !(typeof(src) <: EnzymeCore.Const) && dsrc !== src.val
+                    dsrc .+= tied .* NNlib.gather(share, cache_idx; checkbounds = false)
+                end
+                ddst .= kept .* share
+            end
+        end
+        return (nothing, nothing, nothing, nothing)
+    end
 
     for (ddst, dsrc) in zip(ddsts, dsrcs)
         if !(typeof(dst) <: EnzymeCore.Const) && ddst !== dst.val
 
             if !(typeof(src) <: EnzymeCore.Const) && dsrc !== src.val
-                dsrc .+= NNlib.∇scatter!_src(op.val, ddst, dst_old, dst_val, src_val, cache_idx, extra...)
+                dsrc .+= NNlib.∇scatter!_src(op.val, ddst, dst_old, dst_val, src_val, cache_idx)
             end
 
             # after dsrc, which reads the same seed; the other ops pass the seed through
             if dst_old !== nothing
-                ddst .= NNlib.∇scatter!_dst(op.val, ddst, dst_old, dst_val, src_val, cache_idx, extra...)
+                ddst .= NNlib.∇scatter!_dst(op.val, ddst, dst_old, dst_val, src_val, cache_idx)
             end
 
         end
