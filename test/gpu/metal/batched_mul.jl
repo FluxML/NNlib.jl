@@ -30,9 +30,40 @@
         @test test_gradients(batched_mul, randn(Float32, n, n, 2), randn(Float32, n, n, 2); test_gpu=true, atol=1f-3)
     end
 
-    # Float16 goes through the generic per-slice path
     @test gputest(DEVICE, batched_mul, randn(Float16, 8, 8, 4), randn(Float16, 8, 8, 4);
                   checkgrad=false)
+end
+
+@testset "batched_mul Float16" begin
+    # `Float16` is not a `BlasFloat`, yet takes the single MPSGraph call like `Float32`,
+    # not NNlib's per-slice fallback. Count the debug messages that the fallback logs.
+    function fallbacks(f)
+        logger = Test.TestLogger(min_level=Base.CoreLogging.Debug)
+        Base.CoreLogging.with_logger(f, logger)
+        return count(l -> l._module === NNlib, logger.logs)
+    end
+
+    @testset "batch sizes $na, $nb; transposed $ta, $tb" for (na, nb) in ((3, 3), (1, 3)),
+            ta in (false, true), tb in (false, true)
+        a = randn(Float16, ta ? (7, 5, na) : (5, 7, na))
+        b = randn(Float16, tb ? (9, 7, nb) : (7, 9, nb))
+        wrapA = ta ? batched_transpose : identity
+        wrapB = tb ? batched_adjoint : identity
+        ref = batched_mul(wrapA(Float32.(a)), wrapB(Float32.(b)))
+        A, B = wrapA(DEVICE(a)), wrapB(DEVICE(b))
+
+        out = batched_mul(A, B)
+        @test eltype(out) == Float16
+        @test Float32.(Array(out)) ≈ ref rtol=2f-2
+
+        # `Float32` coefficients are accepted too
+        c = randn(Float16, size(ref))
+        C = DEVICE(c)
+        n = fallbacks(() -> batched_mul!(C, A, B, 0.12345f0, 0.23456f0))
+        @test Float32.(Array(C)) ≈ 0.12345f0 .* ref .+ 0.23456f0 .* Float32.(c) rtol=2f-2
+        # broadcasting a size-1 batch may need the fallback, depending on the Metal version
+        na == nb && @test n == 0
+    end
 end
 
 @testset "batched_mul ComplexF32" begin

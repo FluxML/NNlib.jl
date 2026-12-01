@@ -43,6 +43,17 @@ function NNlib._batched_gemm!(::Type{<:MtlArray}, transA::Char, transB::Char,
     return C
 end
 
+# `Float16` is not a `BlasFloat`, so NNlib would multiply it slice by slice without ever
+# reaching `_batched_gemm!`. Send it through the same stride analysis as `Float32`.
+# `α` and `β` may be `Float32`, as `MPSGraphs.matmul!` converts them to the eltype.
+function NNlib._batched_mul(::Type{<:MtlArray{Float16}}, A, B)
+    C = similar(A, Float16, (size(A, 1), size(B, 2), max(size(A, 3), size(B, 3))))
+    return NNlib.batched_mul!(C, NNlib._copy_if_faster(A), NNlib._copy_if_faster(B))
+end
+
+NNlib._batched_mul!(::Type{DT}, C, A, B, α::Number, β::Number) where {DT<:MtlArray{Float16}} =
+    NNlib._batched_try_gemm!(DT, C, A, B, α, β, Float32)
+
 # Pretty-printing and conversion of a batched adjoint/transpose of an `MtlArray`,
 # mirroring `NNlibCUDAExt`: route through the CPU to avoid scalar indexing.
 const MtlBatchedAdjoint{T} = BatchedAdjoint{T, <:MtlArray{T}}
