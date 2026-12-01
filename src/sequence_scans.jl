@@ -82,7 +82,7 @@ function ssd_scan(x::AbstractArray{<:Any,4}, dt::AbstractArray{<:Any,3}, A::Abst
     check_ssd_scan(x, dt, A, B, C, D, initial_state, chunk_size)
     P, h, n, b = size(x)
     T = promote_type(Float32, eltype(x), eltype(dt), eltype(A), eltype(B), eltype(C),
-                     nonfloat_eltype(D), nonfloat_eltype(initial_state))
+                     dual_eltype(initial_state))
     if n == 1 && !within_gradient(x) && step_kernels_apply(size(B, 1), x, dt, A, B, C, D, initial_state)
         return ssd_step_kernel(T, scan_dense.((x, dt, A, B, C, D, initial_state))..., lengths)
     end
@@ -100,18 +100,29 @@ function ssd_scan(x::AbstractArray{<:Any,4}, dt::AbstractArray{<:Any,3}, A::Abst
     state = initial_state === nothing ? nothing : T.(initial_state)
     y, state = n == 1 ? ssd_step(xT, dt, A, repeat_heads(B, r), repeat_heads(C, r), state) :
                         ssd_chunked(xT, dt, A, B, C, state, chunk_size)
-    y = D === nothing ? y : y .+ reshape(T.(D), 1, h) .* xT
+    # `D` only enters the skip connection, so a dual number in it is carried there and not
+    # through the scan, which then stays on the plain (BLAS) path
+    y = D === nothing ? y : y .+ reshape(promote_type(T, dual_eltype(D)).(D), 1, h) .* xT
     return output_eltype(y, x), state
 end
 
-# `D` and `initial_state` don't set the precision of a scan, but a dual number in them
-# (ForwardDiff, or `Zygote.hessian`) has to be carried through the computation.
-nonfloat_eltype(x) = eltype(x) <: AbstractFloat ? Union{} : eltype(x)
-nonfloat_eltype(::Nothing) = Union{}
+# Dual numbers (ForwardDiff, or `Zygote.hessian`) in an optional argument have to be carried
+# through the computation, while other element types of it, e.g. a real-valued `ComplexF32`,
+# are converted to the precision of the scan as before. Extended in `NNlibForwardDiffExt`.
+dual_eltype(x) = Union{}
 
-# The output in the precision of `x`, e.g. Float16 when the scan ran in Float32. An output of
-# dual numbers, from a dual in any other argument, is returned as it is.
-output_eltype(y, x) = eltype(y) == eltype(x) || !(eltype(y) <: AbstractFloat) ? y : eltype(x).(y)
+# The output in the precision of `x`, e.g. Float16 when the scan ran in Float32.
+output_eltype(y, x) = eltype(y) == eltype(x) ? y : scan_output(y, eltype(x))
+
+# For an output of dual numbers from a dual in another argument, `NNlibForwardDiffExt` rounds
+# the primal values to the precision of `x`, as without duals, and keeps the partials.
+scan_output(y, ::Type{S}) where {S} = S.(y)
+
+# Like a conversion, the cotangent passes through (Zygote can't differentiate the dual method).
+function rrule(::typeof(scan_output), y, ::Type{S}) where {S}
+    scan_output_pullback(Δ) = (NoTangent(), ProjectTo(y)(unthunk(Δ)), NoTangent())
+    return scan_output(y, S), scan_output_pullback
+end
 
 function check_ssd_scan(x, dt, A, B, C, D, initial_state, chunk_size)
     P, h, n, b = size(x)
@@ -269,7 +280,7 @@ function gated_delta_rule(q::AbstractArray{<:Any,4}, k::AbstractArray{<:Any,4},
     dk, hk, n, b = size(q)
     h = size(v, 2)
     T = promote_type(Float32, eltype(q), eltype(k), eltype(v), eltype(g), eltype(beta),
-                     nonfloat_eltype(initial_state))
+                     dual_eltype(initial_state))
     scale = T(something(scale, 1 / sqrt(T(dk))))
     if n == 1 && !within_gradient(q) && step_kernels_apply(dk, q, k, v, g, beta, initial_state)
         return delta_step_kernel(scan_dense.((q, k, v, g, beta))..., scale, scan_dense(initial_state), lengths)
