@@ -231,41 +231,29 @@ See also [`logsoftmax`](@ref).
 function logsumexp(x::AbstractArray; dims = :)
     # Base's lazy reductions regress for scalar/Float16 sums and fail on Julia 1.10.
     max_ = fast_maximum(x; dims)
-    return _lse_finish.(max_, sum(_exp.(x .- max_); dims))
+    return max_ .+ log.(sum(_lse_weight.(x, max_); dims))
 end
 
 function logsumexp(x::AbstractGPUArray; dims = :)
     max_ = fast_maximum(x; dims)
-    shifted = Base.Broadcast.instantiate(broadcasted(-, x, max_))
-    return _lse_finish.(max_, sum(_exp, shifted; dims))
+    weights = Base.Broadcast.instantiate(broadcasted(_lse_weight, x, max_))
+    return max_ .+ log.(sum(weights; dims))
 end
 
-# `max_ + log(s)`, or the maximum itself when it is infinite: then `x .- max_` has a NaN
-# (`Inf - Inf` or `-Inf + Inf`), but `logsumexp` is `Inf` when an entry is `Inf`, and `-Inf`
-# when all are `-Inf`.
-@inline _lse_finish(m, s) = ifelse(isfinite(m), m + log(s), m)
-
-# `exp(x - max_)`, the weight of `x` in the gradient before it is divided by the sum. Where the
-# maximum is infinite, the entries equal to it share the gradient equally, as in the Mooncake
-# rule (`softmax` does the same for `Inf`).
+# `exp(x - m)`, the weight of `x` before it is divided by the sum. It is `NaN` exactly where an
+# infinite `x` equals the infinite maximum `m`: those entries count as 1 and share the gradient
+# equally, as in the Mooncake rule, while a `NaN` input keeps its `NaN` weight.
 @inline function _lse_weight(x, m)
     w = _exp(x - m)
-    return ifelse(isfinite(m), w, oftype(w, x == m))
+    return ifelse(isnan(w) & !isnan(x), one(w), w)
 end
-
-# On the CPU, checking the maxima is cheap, and when they are all finite (the usual case) the
-# plain exponential broadcast is as fast as before. On a GPU, `all` would force a host sync,
-# so the weights are always computed on the device with `_lse_weight`.
-_lse_weights(x::AbstractArray, max_) =
-    all(isfinite, max_) ? _exp.(x .- max_) : _lse_weight.(x, max_)
-_lse_weights(x::AbstractGPUArray, max_) = _lse_weight.(x, max_)
 
 function rrule(::typeof(logsumexp), x::AbstractArray{T}; dims = :) where {T}
     # The gradient is `softmax`, but both compute `tmp` and its sum so they are worth saving.
     max_ = fast_maximum(x; dims)
-    tmp = _lse_weights(x, max_)
+    tmp = _lse_weight.(x, max_)
     s = sum(tmp; dims)
-    y = _lse_finish.(max_, s)
+    y = max_ .+ log.(s)
     logsumexp_pullback(dy) = (NoTangent(), float(T).(unthunk(dy) .* tmp ./ s))
     return y, logsumexp_pullback
 end
