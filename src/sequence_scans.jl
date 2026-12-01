@@ -103,26 +103,17 @@ function ssd_scan(x::AbstractArray{<:Any,4}, dt::AbstractArray{<:Any,3}, A::Abst
     # `D` only enters the skip connection, so a dual number in it is carried there and not
     # through the scan, which then stays on the plain (BLAS) path
     y = D === nothing ? y : y .+ reshape(promote_type(T, dual_eltype(D)).(D), 1, h) .* xT
-    return output_eltype(y, x), state
+    return scan_output(y, x), state
 end
 
 # Dual numbers (ForwardDiff, or `Zygote.hessian`) in an optional argument have to be carried
 # through the computation, while other element types of it, e.g. a real-valued `ComplexF32`,
-# are converted to the precision of the scan as before. Extended in `NNlibForwardDiffExt`.
+# are converted to the precision of the scan. Extended in `NNlibForwardDiffExt`.
 dual_eltype(x) = Union{}
 
-# The output in the precision of `x`, e.g. Float16 when the scan ran in Float32.
-output_eltype(y, x) = eltype(y) == eltype(x) ? y : scan_output(y, eltype(x))
-
-# For an output of dual numbers from a dual in another argument, `NNlibForwardDiffExt` rounds
-# the primal values to the precision of `x`, as without duals, and keeps the partials.
-scan_output(y, ::Type{S}) where {S} = S.(y)
-
-# Like a conversion, the cotangent passes through (Zygote can't differentiate the dual method).
-function rrule(::typeof(scan_output), y, ::Type{S}) where {S}
-    scan_output_pullback(Δ) = (NoTangent(), ProjectTo(y)(unthunk(Δ)), NoTangent())
-    return scan_output(y, S), scan_output_pullback
-end
+# The output in the precision of `x`, e.g. Float16 when the scan ran in Float32. For an output
+# of dual numbers, `NNlibForwardDiffExt` keeps the duals and converts their values.
+scan_output(y, x) = eltype(y) == eltype(x) ? y : eltype(x).(y)
 
 function check_ssd_scan(x, dt, A, B, C, D, initial_state, chunk_size)
     P, h, n, b = size(x)
@@ -297,7 +288,7 @@ function gated_delta_rule(q::AbstractArray{<:Any,4}, k::AbstractArray{<:Any,4},
     state = initial_state === nothing ? nothing : T.(initial_state)
     o, state = n == 1 ? gated_delta_step(q, k, T.(v), g, beta, state) :
                         gated_delta_chunked(q, k, T.(v), g, beta, state, chunk_size)
-    return output_eltype(o, v), state
+    return scan_output(o, v), state
 end
 
 function check_gated_delta_rule(q, k, v, g, beta, initial_state, chunk_size)

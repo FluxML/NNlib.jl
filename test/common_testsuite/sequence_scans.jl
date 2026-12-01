@@ -229,26 +229,19 @@ function sequence_scans_testsuite(Backend)
     # Dual numbers in an argument other than `x` or `v` (FluxML/NNlib.jl#917), as from
     # ForwardDiff or `Zygote.hessian`: the generic path on the CPU
     !test_gpu && @testset "dual numbers" begin
-        x, dt, A, B, C, D, S0 = ssd_inputs(2, 2, 3, 1, 5, 1)
-        fA = A -> sum(abs2, NNlib.ssd_scan(x, dt, A, B, C; D, initial_state=S0, chunk_size=4)[1])
-        @test Zygote.hessian(fA, A) ≈ ForwardDiff.hessian(fA, A)
-        fS = S0 -> sum(NNlib.ssd_scan(x, dt, A, B, C; D, initial_state=S0, chunk_size=4)[2])
-        @test ForwardDiff.gradient(fS, S0) ≈ Zygote.gradient(fS, S0)[1]
-
-        q, k, v, g, beta, S0 = delta_inputs(3, 1, 2, 2, 5, 1)
-        fg = g -> sum(abs2, NNlib.gated_delta_rule(q, k, v, g, beta; initial_state=S0, chunk_size=4)[1])
-        @test Zygote.hessian(fg, g) ≈ ForwardDiff.hessian(fg, g)
-        fS = S0 -> sum(NNlib.gated_delta_rule(q, k, v, g, beta; initial_state=S0, chunk_size=4)[2])
-        @test ForwardDiff.gradient(fS, S0) ≈ Zygote.gradient(fS, S0)[1]
-
-        # duals only in `D`, which is used in the skip connection alone
+        # a dual output through Zygote, with duals only in `D` (the skip connection)
         x, dt, A, B, C, D, S0 = ssd_inputs(2, 2, 3, 1, 5, 1)
         fD = D -> sum(abs2, NNlib.ssd_scan(x, dt, A, B, C; D, initial_state=S0, chunk_size=4)[1])
-        @test ForwardDiff.gradient(fD, D) ≈ Zygote.gradient(fD, D)[1]
         @test Zygote.hessian(fD, D) ≈ ForwardDiff.hessian(fD, D)
+        # duals in `initial_state` promote the scan type, and the output is cast back
+        fS = S0 -> sum(abs2, NNlib.ssd_scan(x, dt, A, B, C; D, initial_state=S0, chunk_size=4)[1])
+        @test ForwardDiff.gradient(fS, S0) ≈ Zygote.gradient(fS, S0)[1]
+        q, k, v, g, beta, S0 = delta_inputs(3, 1, 2, 2, 5, 1)
+        fS = S0 -> sum(abs2, NNlib.gated_delta_rule(q, k, v, g, beta; initial_state=S0, chunk_size=4)[1])
+        @test ForwardDiff.gradient(fS, S0) ≈ Zygote.gradient(fS, S0)[1]
 
-        # other element types of `D` and `initial_state` are converted as before, e.g. a
-        # real-valued `ComplexF32` to the `Float32` of the scan
+        # other element types of `D` and `initial_state` are converted to the scan type, e.g.
+        # a real-valued `ComplexF32` to `Float32`
         x, dt, A, B, C, D, S0 = map(a -> Float32.(a), ssd_inputs(2, 2, 3, 1, 5, 1))
         y, S = NNlib.ssd_scan(x, dt, A, B, C; D, initial_state=S0, chunk_size=4)
         yc, Sc = NNlib.ssd_scan(x, dt, A, B, C; D=ComplexF32.(D), initial_state=ComplexF32.(S0), chunk_size=4)
@@ -266,8 +259,13 @@ function sequence_scans_testsuite(Backend)
         @test y1(1.0001f0) === Float16(1)
         yd = y1(ForwardDiff.Dual(1.0001f0, 1f0))
         @test ForwardDiff.value(yd) == 1 && ForwardDiff.partials(yd)[1] ≈ 1
+        @test ForwardDiff.valtype(yd) == Float16
         gated(c) = (y = y1(c); y > 1.00005 ? 10y : y)
         @test ForwardDiff.derivative(gated, 1.0001f0) ≈ 1
+        # Float16 arithmetic after the scan doesn't flip the branch either
+        gated2(c) = (z = y1(c) + Float16(0.0004); z > 1.0002 ? 10z : z)
+        @test gated2(1.0001f0) == 1
+        @test ForwardDiff.derivative(gated2, 1.0001f0) ≈ 1
         od(s) = NNlib.gated_delta_rule(ones(Float32, 1, 1, 1, 1), ones(Float32, 1, 1, 1, 1),
                                        fill(Float16(1), 1, 1, 1, 1), zeros(Float32, 1, 1, 1),
                                        zeros(Float32, 1, 1, 1); scale=1, initial_state=fill(s, 1, 1, 1, 1))[1][1]

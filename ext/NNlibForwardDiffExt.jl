@@ -55,14 +55,12 @@ end
 # `initial_state`) are carried through, see `NNlib.dual_eltype`.
 NNlib.dual_eltype(x::AbstractArray{<:ForwardDiff.Dual}) = eltype(x)
 
-# The output of a scan in the precision `S` of its input `x`, when a dual number in another
-# argument made it dual: the primal values are rounded to `S` as for plain numbers, so that
-# e.g. a comparison takes the same branch under ForwardDiff, and the partials are kept.
-NNlib.scan_output(y::AbstractArray{<:ForwardDiff.Dual}, ::Type{S}) where {S<:AbstractFloat} =
-    round_primal.(y, S)
-
-round_primal(x::Real, ::Type{S}) where {S} = oftype(x, S(x))
-round_primal(x::ForwardDiff.Dual{Tg}, ::Type{S}) where {Tg,S} =
-    ForwardDiff.Dual{Tg}(round_primal(ForwardDiff.value(x), S), ForwardDiff.partials(x))
+# A scan output of dual numbers, from a dual in another argument than `x`, as duals at the
+# precision of `x`, consistent with a dual `x` and with the plain call.
+NNlib.scan_output(y::AbstractArray{<:ForwardDiff.Dual}, x::AbstractArray{<:AbstractFloat}) =
+    with_value_type(eltype(y), eltype(x)).(y)
+with_value_type(::Type{ForwardDiff.Dual{Tg,V,N}}, ::Type{S}) where {Tg,V,N,S} =
+    ForwardDiff.Dual{Tg,with_value_type(V, S),N}
+with_value_type(::Type{<:Real}, ::Type{S}) where {S} = S
 
 end
