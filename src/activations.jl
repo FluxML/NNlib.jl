@@ -902,8 +902,8 @@ julia> lineplot(-5, 5, logcosh, height=7)
           ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀x⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀           
 ```
 """
-# `cosh` is even (on ℂ too): reflect into `real(x) >= 0` so `-Inf` and large negative `x` don't overflow.
 @inline logcosh(x) = (a = ifelse(real(x) < 0, -x, x); a + softplus(-2a) - oftf(x, log2))
+# `cosh` is even (on ℂ too): reflect into `real(x) >= 0` so `-Inf` and large negative `x` don't overflow.
 
 const log2 = log(2)
 
