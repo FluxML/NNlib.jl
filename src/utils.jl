@@ -123,6 +123,9 @@ end
 
 unsqueeze(x) = reshape(x, 1, size(x)...)
 
+# AD extensions can split the operands and redispatch to the same backend.
+_bilinear(f::F, a, b, args...; kwargs...) where {F} = f(a, b, args...; kwargs...)
+
 
 """
     _fast_broadcast!(f, x, y, z...)

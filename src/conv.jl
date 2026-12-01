@@ -110,10 +110,18 @@ end
 # Let's generate auto-allocating versions of all our functions, for all backends.
 # We `@timeit` these methods separately, as we want to know how much time is spent in
 # allocation.  :P
+for op in (:conv, :∇conv_data, :∇conv_filter)
+    @eval function $op(a::AbstractArray{<:Any,N}, b::AbstractArray{<:Any,N},
+                       cdims::ConvDims; kwargs...) where {N}
+        return _bilinear($(Symbol(:_, op)), a, b, cdims; kwargs...)
+    end
+end
+
 for backend in (Symbol(), :_direct, :_im2col)
+    prefix = backend === Symbol() ? "_" : ""
     # First make auto-allocating versions of the conv()-like calls:
     @eval begin
-        function $(Symbol("conv$(backend)"))(
+        function $(Symbol(prefix, :conv, backend))(
                         x::AbstractArray{xT,N}, w::AbstractArray{wT,N},
                         cdims::ConvDims; kwargs...) where {xT, wT, N}
             y = similar(x, promote_type(xT, wT), output_size(cdims)...,
@@ -123,7 +131,7 @@ for backend in (Symbol(), :_direct, :_im2col)
     end
 
     @eval begin
-        function $(Symbol("∇conv_data$(backend)"))(
+        function $(Symbol(prefix, :∇conv_data, backend))(
                         dy::AbstractArray{yT,N}, w::AbstractArray{wT,N},
                         cdims::C; kwargs...) where {yT, wT, N, C <: ConvDims}
             dx = similar(dy, input_size(cdims)..., channels_in(cdims), size(dy, N))
@@ -132,7 +140,7 @@ for backend in (Symbol(), :_direct, :_im2col)
     end
 
     @eval begin
-        function $(Symbol("∇conv_filter$(backend)"))(
+        function $(Symbol(prefix, :∇conv_filter, backend))(
                         x::AbstractArray{xT,N}, dy::AbstractArray{yT,N},
                         cdims::ConvDims; kwargs...) where {xT, yT, N}
             dw = similar(dy, kernel_size(cdims)..., channels_in(cdims) ÷ groupcount(cdims),
