@@ -26,7 +26,8 @@ end
 # transposition, but only for real `Float16`/`Float32`, and only when the batch
 # dimensions match (it cannot broadcast a size-1 batch). Everything else — complex
 # eltypes, batch broadcasting, or operands that did not reduce to a plain `MtlArray`
-# — is routed through NNlib's generic per-slice `mul!`, which stays correct.
+# (including a destination that is a strided view) — is routed through NNlib's generic
+# per-slice `mul!`, which stays correct.
 
 # Re-apply a BLAS transpose flag as the lazy batched wrapper understood by
 # `batched_mul_generic!`.
@@ -35,7 +36,7 @@ _rewrap_batched(t::Char, X) = t == 'N' ? X : t == 'T' ? batched_transpose(X) : b
 function NNlib._batched_gemm!(::Type{<:MtlArray}, transA::Char, transB::Char,
                               α::Number, A, B, β::Number, C)
     if eltype(C) <: Union{Float16, Float32} && A isa MtlArray && B isa MtlArray &&
-            size(A, 3) == size(C, 3) && size(B, 3) == size(C, 3)
+            C isa MtlArray && size(A, 3) == size(C, 3) && size(B, 3) == size(C, 3)
         Metal.MPSGraphs.matmul!(C, A, B, α, β; tA=transA, tB=transB)
     else
         batched_mul_generic!(C, _rewrap_batched(transA, A), _rewrap_batched(transB, B), α, β)
