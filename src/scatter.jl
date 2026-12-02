@@ -202,6 +202,9 @@ calling `scatter!(op, dst, src, idx)` on it.
 
 * `checkbounds = false` skips the check of the indices on a GPU, see [`scatter!`](@ref).
 
+* For `op = max` or `min`, the values tied for the extremum of a destination, `init` among
+  them, share its gradient equally.
+
 See [`scatter!`](@ref) for full details on how `idx` works.
 
 # Examples
@@ -255,8 +258,11 @@ scatter_empty(op::typeof(mean), T) = zero(T)
 ∇scatter!_src(op::Union{typeof(*),typeof(/)}, Δ, dst_old, dst, src, idx) =
     gather(dst_old, idx; checkbounds = false) .* ∇scatter_src(op, Δ, dst, src, idx)
 ∇scatter!_dst(op, Δ, dst_old, dst, src, idx) = Δ
+# For `max`/`min` both cotangents come from the tie counts, see `∇scatter!` below.
 ∇scatter!_dst(op::Union{typeof(max),typeof(min)}, Δ, dst_old, dst, src, idx) =
-    (dst_old .== op.(dst_old, dst)) .* Δ
+    ∇scatter!(op, Δ, dst_old, dst, src, idx)[1]
+∇scatter!_src(op::Union{typeof(max),typeof(min)}, Δ, dst_old, dst, src, idx) =
+    ∇scatter!(op, Δ, dst_old, dst, src, idx)[2]
 # dst_new = dst_old * P (or dst_old / P), with P the product of the sources scattered to each entry
 ∇scatter!_dst(::typeof(*), Δ, dst_old, dst, src, idx) =
     Δ .* scatter(*, src, idx; dstsize = size(dst), checkbounds = false)
@@ -270,8 +276,88 @@ modify_src(::typeof(/), X, Y) = .-X ./ Y.^2
 
 ∇scatter_src(op::Union{typeof(+),typeof(-)}, Δ, dst, src, idx) =
     modify_src(op, gather(Δ, idx; checkbounds = false))
-∇scatter_src(::Union{typeof(max),typeof(min)}, Δ, dst, src, idx) =
-    (src .== gather(dst, idx; checkbounds = false)) .* gather(Δ, idx; checkbounds = false)
+∇scatter_src(op::Union{typeof(max),typeof(min)}, Δ, dst, src, idx) =
+    ∇scatter_src(op, Δ, dst, src, idx, nothing)
+
+# For `max` and `min`, every value equal to the extremum of a destination gets an equal share
+# of its cotangent, so that the shares add up to `Δ` (the Mooncake rules split ties the same
+# way). `start_tied` marks the destinations whose starting value, `init` or the old `dst` of
+# `scatter!`, is one of the tied values: it counts as one more, though only `scatter!`
+# passes it a gradient.
+#
+# Returns the mask of the tied sources, `src .== gather(dst, idx)`, and the number of tied
+# values for each destination, as `Int32` for backends without 64-bit atomics (as in the
+# `mean` gradient). Both are piecewise constant, hence not differentiable, which also keeps
+# their mutation out of nested AD (e.g. Zygote over Zygote).
+function extremum_ties(dst, src, idx, start_tied)
+    counts = similar(dst, Int32)
+    counts .= start_tied
+    tied = similar(src, Bool)
+    count_ties!(counts, tied, dst, src, idx)
+    return tied, counts
+end
+
+@non_differentiable extremum_ties(::Any...)
+
+# `tied[:, ..., k...] .= src[:, ..., k...] .== dst[:, ..., idx[k]...]`, and
+# `counts[:, ..., idx[k]...] .+= tied[:, ..., k...]`
+function count_ties!(counts::AbstractArray, tied, dst, src, idx)
+    colons = ntuple(_ -> Colon(), scatter_dims(dst, src, idx))
+    for k in CartesianIndices(idx)
+        t = _view(tied, colons, k)
+        t .= _view(src, colons, k) .== _view(dst, colons, idx[k])
+        c = _view(counts, colons, idx[k])
+        c .+= t
+    end
+    return counts, tied
+end
+
+# On a GPU, one pass over `src` writes the mask, and only the tied sources issue an atomic add.
+count_ties!(counts::AnyGPUArray, tied, dst, src, idx) =
+    count_ties!(KernelAbstractions.get_backend(counts), counts, tied, dst, src, _to_backend(counts, idx))
+
+function count_ties!(backend::KernelAbstractions.Backend, counts, tied, dst, src, idx)
+    n_dims = scatter_dims(dst, src, idx)
+    args = if n_dims == 0
+        ndrange = length(idx)
+        ()
+    else
+        dims = size(dst)[1:n_dims]
+        max_dims_idx = prod(dims)
+        ndrange = max_dims_idx * length(idx)
+        (CartesianIndices(dims), max_dims_idx)
+    end
+    _count_ties!(backend)(counts, tied, dst, src, idx, args...; ndrange)
+    return counts, tied
+end
+
+@kernel function _count_ties!(counts, tied, dst, src, idxs)
+    i = @index(Global)
+    @inbounds idx = Tuple(_convert_i64(idxs[i]))
+    @inbounds t = tied[i] = src[i] == dst[idx...]
+    t && _atomic_scatter!(counts, idx, +, one(eltype(counts)))
+end
+
+@kernel function _count_ties!(counts, tied, dst, src, idxs, dim_ids::CartesianIndices, max_dims_idx::Int)
+    i = @index(Global)
+    j, k = divrem(i - 1, max_dims_idx)
+    @inbounds idx = (Tuple(dim_ids[k + 1])..., Tuple(_convert_i64(idxs[j + 1]))...)
+    @inbounds t = tied[i] = src[i] == dst[idx...]
+    t && _atomic_scatter!(counts, idx, +, one(eltype(counts)))
+end
+
+# The cotangent of each destination over its number of tied values, divided once per
+# destination. A destination no index reaches, or a `NaN` one, has no tied value: it divides
+# by 1. Half-precision floats divide in `Float32`, as a count above `floatmax(Float16)` (65504)
+# would overflow to `Inf` and give zeros, and round back.
+extremum_share(Δ, counts) = tie_share.(Δ, counts)
+
+@inline tie_share(δ, c) = δ / max(c, one(c))
+@inline tie_share(δ::AbstractFloat, c) =
+    sizeof(δ) < 4 ? oftype(δ, Float32(δ) / Float32(max(c, one(c)))) : δ / max(c, one(c))
+
+init_tied(init, dst) = dst .== convert(eltype(dst), init)
+init_tied(::Nothing, dst) = false
 
 function ∇scatter_src(
     op::Union{typeof(*),typeof(/)}, Δ, dst,
@@ -327,6 +413,24 @@ function ∇scatter_src(
 end
 
 ∇scatter_src(op, Δ, dst, src, idx) = ∇scatter_src(op, unthunk(Δ), dst, src, idx)
+# `init` only matters for `max` and `min`, where it can tie with the sources
+∇scatter_src(op, Δ, dst, src, idx, init) = ∇scatter_src(op, Δ, dst, src, idx)
+function ∇scatter_src(::Union{typeof(max),typeof(min)}, Δ, dst, src, idx, init)
+    tied, counts = extremum_ties(dst, src, idx, init_tied(init, dst))
+    share = extremum_share(unthunk(Δ), counts)
+    return tied .* gather(share, idx; checkbounds = false)
+end
+
+# The cotangents of `dst` and `src` for `scatter!`. For `max`/`min` the tie mask and counts
+# are found once for both, and the shares of the cotangent once per destination.
+∇scatter!(op, Δ, dst_old, dst, src, idx) =
+    (∇scatter!_dst(op, Δ, dst_old, dst, src, idx), ∇scatter!_src(op, Δ, dst_old, dst, src, idx))
+function ∇scatter!(::Union{typeof(max),typeof(min)}, Δ, dst_old, dst, src, idx)
+    kept = dst_old .== dst
+    tied, counts = extremum_ties(dst, src, idx, kept)
+    share = extremum_share(Δ, counts)
+    return kept .* share, tied .* gather(share, idx; checkbounds = false)
+end
 
 function rrule(::typeof(scatter!), op, dst::AbstractArray, src::AbstractArray, idx::AbstractArray;
                checkbounds::Bool = true)
@@ -334,8 +438,7 @@ function rrule(::typeof(scatter!), op, dst::AbstractArray, src::AbstractArray, i
     scatter!(op, dst, src, idx; checkbounds)
     function scatter!_pullback(Δ)
         Δ = unthunk(Δ)
-        return (NoTangent(), NoTangent(), ∇scatter!_dst(op, Δ, dst_old, dst, src, idx),
-                ∇scatter!_src(op, Δ, dst_old, dst, src, idx), NoTangent())
+        return (NoTangent(), NoTangent(), ∇scatter!(op, Δ, dst_old, dst, src, idx)..., NoTangent())
     end
     dst, scatter!_pullback
 end
@@ -346,6 +449,6 @@ scale_init(::Union{typeof(*),typeof(/)}, init::Number, Δsrc) = convert(eltype(�
 
 function rrule(::typeof(scatter), op, src::AbstractArray, idx::AbstractArray; init = nothing, kws...)
     y = scatter(op, src, idx; init, kws...)
-    scatter_pullback(Δ) = (NoTangent(), NoTangent(), scale_init(op, init, ∇scatter_src(op, unthunk(Δ), y, src, idx)), NoTangent())
+    scatter_pullback(Δ) = (NoTangent(), NoTangent(), scale_init(op, init, ∇scatter_src(op, unthunk(Δ), y, src, idx, init)), NoTangent())
     y, scatter_pullback
 end

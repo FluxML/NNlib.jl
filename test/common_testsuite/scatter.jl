@@ -185,6 +185,10 @@ function scatter_testsuite(Backend)
         @testset "∂src" begin
             for op in (+, -, *, /, mean, max, min), i in (0, 1), IT in (Int8, Int64)
                 src = T.(srcs[(i, false)])
+                # Ties for a `max`/`min` share the gradient, which a finite difference of one
+                # element at a time can't see: keep the sources distinct here, ties are
+                # tested below.
+                op in (max, min) && (src = src .+ T(0.01) .* reshape(1:length(src), size(src)))
                 idx = IT.(idxs[:int])
                 idx_d = device(idx)
                 @test test_gradients(xs -> scatter(op, xs, idx), src;
@@ -212,6 +216,42 @@ function scatter_testsuite(Backend)
             @test test_gradients(xs -> scatter(op, xs, idx; init = T(2.7)), src;
                 test_gpu = Backend != CPU, reference = get_reference_ad(op),
                 f_gpu = xs -> scatter(op, xs, idx_d; init = T(2.7)))
+        end
+
+        # FluxML/NNlib.jl#922: values tied for the extremum of a destination share its gradient
+        @testset "∂ with ties - $op" for op in (max, min)
+            gsum(f, xs...) = map(cpu, Zygote.gradient((xs...) -> sum(f(xs...)), map(device, xs)...))
+            # sources 1 and 2 tie for destination 1
+            @test gsum(x -> scatter(op, x, device([1, 1, 2])), T[2, 2, 3])[1] == T[0.5, 0.5, 1]
+            @test gsum(x -> scatter(op, x, device([1, 1, 1])), T[0, 0, 0])[1] ≈ fill(T(1/3), 3)
+            # the gradient of each destination adds up to its cotangent, per leading index
+            x = T[1 1 5 1; 2 3 3 3]
+            dx = gsum(x -> scatter(op, x, device([1, 1, 2, 1])), x)[1]
+            @test vec(sum(dx; dims=2)) ≈ T[2, 2]
+            @test dx ≈ (op === max ? T[1/3 1/3 1 1/3; 0 1/2 1 1/2] : T[1/3 1/3 1 1/3; 1 0 1 0])
+            # with a weight on each destination
+            w = device(T[2, 10])
+            @test cpu(Zygote.gradient(x -> sum(w .* scatter(op, x, device([1, 1, 2]))), device(T[2, 2, 3]))[1]) == T[1, 1, 10]
+            # `init` competes for the extremum, and takes a share when it ties
+            @test gsum(x -> scatter(op, x, device([1, 1, 2]); init = T(2)), T[2, 2, 3])[1] ≈
+                  (op === max ? T[1/3, 1/3, 1] : T[1/3, 1/3, 0])
+            # an old `dst` value tied with the sources of `scatter!` is one of them
+            dd, ds = gsum((d, s) -> scatter!(op, copy(d), s, device([1, 1])), T[2, 0], T[2, 2])
+            @test dd ≈ T[1/3, 1] && ds ≈ T[1/3, 1/3]
+            dd, ds = gsum((d, s) -> scatter!(op, copy(d), s, device([1, 1])), T[2, 0], T[2, 1])
+            @test dd == (op === max ? T[1/2, 1] : T[0, 1]) && ds == (op === max ? T[1/2, 0] : T[0, 1])
+            # more ties than `floatmax(Float16)`: the division is done in Float32 (on the CPU
+            # only, as Metal has no atomic `max` for Float16; also in gpu/cuda/scatter.jl)
+            if Backend == CPU
+                g16 = gsum(x -> scatter(op, x, ones(Int, 70_000)), ones(Float16, 70_000))[1]
+                @test eltype(g16) == Float16 && all(==(Float16(1 / 70_000)), g16)
+            end
+            # the tie counts are not differentiated, so nested AD works (as without ties)
+            if op === max
+                f(x) = sum(abs2, scatter(op, x, [1, 1, 2]))
+                @test Zygote.gradient(x -> sum(only(Zygote.gradient(f, x))), T[2, 1, 3])[1] == T[2, 0, 2]
+                @test Zygote.gradient(x -> sum(only(Zygote.gradient(f, x))), T[2, 2, 3])[1] == T[1, 1, 2]
+            end
         end
 
         # The `∂dst`/`∂src` data above is all ones for `*`/`/`, which hides the
