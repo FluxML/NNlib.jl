@@ -209,7 +209,8 @@ function ctc_alpha(ŷ::CuArray, y)
   nRepeats = count_repeats(Adapt.adapt(Array, y))
   nThreads = min(U′, MAX_THREADS)
   @cuda blocks=1 threads=nThreads compute_alpha_kernel(ŷ, length(y), T, nRepeats, ycu, z′, alphas, blank)
-  return (loss=-1 * logsumexp(alphas[end-1:end]), alpha=alphas, z′=z′, yhat=ŷ, nRepeats=nRepeats)
+  # the last two rows of the last column; an empty target has only one row
+  return (loss=-1 * logsumexp(alphas[max(1, U′-1):U′, T]), alpha=alphas, z′=z′, yhat=ŷ, nRepeats=nRepeats)
 end
 
 ctc_loss(ŷ::CuArray, y) = ctc_alpha(ŷ::CuArray, y).loss
