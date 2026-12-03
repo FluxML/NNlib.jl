@@ -34,14 +34,17 @@ end
 # automatic differentiation the generic code runs instead, as its rules nest.
 use_fused_norm(x, dims, ps...) = !within_gradient(x) && fused_norm_applies(x, dims, ps...)
 
+fused_norm_backend(x::AbstractGPUArray) = true
+fused_norm_backend(x::Array) = KernelAbstractions.functional(get_backend(x)) !== false
+
 function fused_norm_applies(x::FusedNormArray, dims, ps...)
     k = leading_ndims(x, dims)
     (k == 0 || isempty(x)) && return false
-    return all(p -> p === nothing || fused_norm_param(p, x, k), ps)
+    return all(p -> p === nothing || fused_norm_param(p, x, k), ps) && fused_norm_backend(x)
 end
 function fused_norm_applies(x::FusedNormArray, ::NormGroups, ps...)
     (ndims(x) < 3 || isempty(x)) && return false
-    return all(p -> p === nothing || fused_norm_param(p, x), ps)
+    return all(p -> p === nothing || fused_norm_param(p, x), ps) && fused_norm_backend(x)
 end
 fused_norm_applies(x, dims, ps...) = false
 
@@ -250,7 +253,8 @@ end
 @kernel inbounds=true unsafe_indices=true function fused_norm_params_kernel!(
         pg, pb, @Const(dy), @Const(x), μ, @Const(rσ), L, MR, ::Val{S}, ::Val{R}) where {S,R}
     t = @index(Local, Linear)
-    w = @index(Group, Linear) - 1
+    group = @index(Group, Linear)
+    w = group - 1
     M, N = size(x)
     A = eltype(rσ)
     nblocks = cld(M, MR)
@@ -366,7 +370,7 @@ end
 
 function fused_batchnorm_applies(x::FusedNormArray, ps...)
     (ndims(x) < 2 || isempty(x)) && return false
-    return all(p -> p === nothing || fused_norm_param(p, x), ps)
+    return all(p -> p === nothing || fused_norm_param(p, x), ps) && fused_norm_backend(x)
 end
 fused_batchnorm_applies(x, ps...) = false
 
@@ -402,7 +406,8 @@ end
 @kernel inbounds=true unsafe_indices=true function batchnorm_sums_kernel!(
         p1, p2, @Const(dy), @Const(x), μ, Sp, L, MR, ::Val{S}, ::Val{R}) where {S,R}
     t = @index(Local, Linear)
-    w = @index(Group, Linear) - 1
+    group = @index(Group, Linear)
+    w = group - 1
     M, N = size(x)
     A = eltype(p1)
     nblocks = cld(M, MR)
