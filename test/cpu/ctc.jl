@@ -19,4 +19,12 @@
   g = [-2.29294774655333e-06 -0.999662657278862 1.75500863563993e-06 0.00669284889063; 0.017985914969696 0.999662657278861 -1.9907078755387e-06 -0.006693150917307; -0.01798362202195 -2.52019580677916e-20 2.35699239251042e-07 3.02026677058789e-07]
   ghat = gradient(ctc_loss, x, y)[1]
   @test g ≈ ghat rtol=1e-5 atol=1e-5
+
+  # an empty target: the only alignment is a blank at every time step
+  y = Int[]
+  for x in ([1. 2. 3.; 2. 1. 1.; 3. 3. 2.], [-3. 12. 8. 15.; 4. 20. -2. 20.; 8. -33. 6. 5.],
+            reshape([1., 2., 3.], 3, 1))
+    @test ctc_loss(x, y) ≈ -sum(logsoftmax(x)[end, :])
+    @test gradient(ctc_loss, x, y)[1] ≈ softmax(x) .- [0, 0, 1]
+  end
 end

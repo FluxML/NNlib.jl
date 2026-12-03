@@ -46,4 +46,11 @@ end
   g = [-2.29294774655333e-06 -0.999662657278862 1.75500863563993e-06 0.00669284889063; 0.017985914969696 0.999662657278861 -1.9907078755387e-06 -0.006693150917307; -0.01798362202195 -2.52019580677916e-20 2.35699239251042e-07 3.02026677058789e-07]
   ghat = gradient(ctc_loss, x_cu, y)[1] |> collect
   @test g ≈ ghat rtol=1e-5 atol=1e-5
+
+  # an empty target: compare with the CPU implementation
+  x = rand(10, 50)
+  x_cu = CuArray(x)
+  @test ctc_loss(x_cu, Int[]) ≈ ctc_loss(x, Int[])
+  ghat = gradient(ctc_loss, x_cu, Int[])[1] |> collect
+  @test ghat ≈ gradient(ctc_loss, x, Int[])[1] rtol=1e-5 atol=1e-5
 end

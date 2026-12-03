@@ -43,7 +43,9 @@ function ctc_alpha(ŷ::AbstractArray, y)
 
   α = fill(log(typed_zero), U′, T)
   α[1,1] = ŷ[blank, 1]
-  α[2,1] = ŷ[z′[2], 1]
+  if U′ > 1
+    α[2,1] = ŷ[z′[2], 1]
+  end
   for t=2:T
     bound = max(1, U′ - 2(T - t) - 1)
     for u=bound:U′
@@ -60,7 +62,9 @@ function ctc_alpha(ŷ::AbstractArray, y)
     α[u,t] += ŷ[z′[u], t]
     end
   end
-  return (loss=-1 * logaddexp(α[end,T], α[end-1, T]), alpha=α, zprime=z′, logsoftyhat=ŷ)
+  # with an empty target, the only path is all blanks and α has a single row
+  loss = U′ == 1 ? -α[1, T] : -1 * logaddexp(α[end,T], α[end-1, T])
+  return (loss=loss, alpha=α, zprime=z′, logsoftyhat=ŷ)
 end
   
 function ∇ctc_loss(ŷ::AbstractArray, y, out)
@@ -75,7 +79,9 @@ function ∇ctc_loss(ŷ::AbstractArray, y, out)
   # Fill bottom-right corner so bounding errors can be avoided
   # by starting `u` at `U′-1`
   β[U′, T] = typed_zero
-  β[U′-1, T] = typed_zero
+  if U′ > 1
+    β[U′-1, T] = typed_zero
+  end
   
   # start at T-1 so that β(T, u) = log(0) for all u < U′ - 1
   for t=(T-1):-1:1
