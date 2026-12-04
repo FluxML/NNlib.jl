@@ -150,3 +150,17 @@ end
         @test Array(gdx) ≈ dx
     end
 end
+
+@testset "pool with eltypes MPSGraph doesn't take" begin
+    # e.g. ForwardDiff duals: these must take the generic path, not MPSGraph
+    val(A) = map(d -> d.value, Array(A))
+    par(A) = map(d -> d.partials[1], Array(A))
+    x = Dual.(randn(Float32, 6, 6, 2, 1), randn(Float32, 6, 6, 2, 1))
+    pdims = PoolDims(x, 2)
+    for pool in (maxpool, meanpool)
+        y = pool(x, pdims)
+        gy = pool(DEVICE(x), pdims)
+        @test val(gy) ≈ val(y)
+        @test par(gy) ≈ par(y)
+    end
+end

@@ -40,3 +40,21 @@ end
     @test Array(softmax(gx; dims = :)) ≈ softmax(x; dims = :) atol=1f-5
     @test Array(logsoftmax(gx; dims = (1, 2))) ≈ logsoftmax(x; dims = (1, 2)) atol=1f-5
 end
+
+@testset "softmax with eltypes MPSGraph doesn't take" begin
+    # e.g. ForwardDiff duals: these must take the generic path, not MPSGraph
+    val(A) = map(d -> d.value, Array(A))
+    par(A) = map(d -> d.partials[1], Array(A))
+    x = Dual.(randn(Float32, 5, 4), randn(Float32, 5, 4))
+    dy = Dual.(randn(Float32, 5, 4), randn(Float32, 5, 4))
+    for (f, ∇f) in ((softmax, ∇softmax), (logsoftmax, ∇logsoftmax))
+        y = f(x; dims=1)
+        gy = f(DEVICE(x); dims=1)
+        @test val(gy) ≈ val(y) atol=1f-5
+        @test par(gy) ≈ par(y) atol=1f-5
+        dx = ∇f(dy, y; dims=1)
+        gdx = ∇f(DEVICE(dy), DEVICE(y); dims=1)
+        @test val(gdx) ≈ val(dx) atol=1f-5
+        @test par(gdx) ≈ par(dx) atol=1f-5
+    end
+end
