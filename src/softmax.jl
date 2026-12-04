@@ -231,19 +231,27 @@ See also [`logsoftmax`](@ref).
 function logsumexp(x::AbstractArray; dims = :)
     # Base's lazy reductions regress for scalar/Float16 sums and fail on Julia 1.10.
     max_ = fast_maximum(x; dims)
-    return max_ .+ log.(sum(_exp.(x .- max_); dims))
+    return max_ .+ log.(sum(_lse_weight.(x, max_); dims))
 end
 
 function logsumexp(x::AbstractGPUArray; dims = :)
     max_ = fast_maximum(x; dims)
-    shifted = Base.Broadcast.instantiate(broadcasted(-, x, max_))
-    return max_ .+ log.(sum(_exp, shifted; dims))
+    weights = Base.Broadcast.instantiate(broadcasted(_lse_weight, x, max_))
+    return max_ .+ log.(sum(weights; dims))
+end
+
+# `exp(x - m)`, the weight of `x` before it is divided by the sum. It is `NaN` exactly where an
+# infinite `x` equals the infinite maximum `m`: those entries count as 1 and share the gradient
+# equally, as in the Mooncake rule, while a `NaN` input keeps its `NaN` weight.
+@inline function _lse_weight(x, m)
+    w = _exp(x - m)
+    return ifelse(isnan(w) & !isnan(x), one(w), w)
 end
 
 function rrule(::typeof(logsumexp), x::AbstractArray{T}; dims = :) where {T}
     # The gradient is `softmax`, but both compute `tmp` and its sum so they are worth saving.
     max_ = fast_maximum(x; dims)
-    tmp = _exp.(x .- max_)
+    tmp = _lse_weight.(x, max_)
     s = sum(tmp; dims)
     y = max_ .+ log.(s)
     logsumexp_pullback(dy) = (NoTangent(), float(T).(unthunk(dy) .* tmp ./ s))
