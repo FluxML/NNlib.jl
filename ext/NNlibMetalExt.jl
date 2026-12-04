@@ -158,6 +158,45 @@ function NNlib.∇conv_filter!(dw::MtlFloatArray{T, 4}, x::MtlFloatArray{T, 4},
     end
 end
 
+# 1D convolutions as 2D convolutions with a singleton second spatial dimension, so they also use
+# MPSGraph (the im2col fallback calls CPU BLAS with Metal pointers).
+_as_2d(a::MtlArray{T, 3}) where {T} = reshape(a, size(a, 1), 1, size(a, 2), size(a, 3))
+
+function _cdims_2d(cdims::NNlib.DenseConvDims{1}, x4, w4)
+    return NNlib.DenseConvDims(x4, w4; stride=(NNlib.stride(cdims)..., 1),
+                               padding=(NNlib.padding(cdims)..., 0, 0),
+                               dilation=(NNlib.dilation(cdims)..., 1),
+                               groups=NNlib.groupcount(cdims),
+                               flipkernel=NNlib.flipkernel(cdims))
+end
+
+function NNlib.conv!(y::MtlFloatArray{T, 3}, x::MtlFloatArray{T, 3},
+                     w::MtlFloatArray{T, 3}, cdims::NNlib.DenseConvDims{1};
+                     kwargs...) where {T}
+    isempty(kwargs) || return NNlib.conv_im2col!(y, x, w, cdims; kwargs...)
+    x4, w4 = _as_2d(x), _as_2d(w)
+    NNlib.conv!(_as_2d(y), x4, w4, _cdims_2d(cdims, x4, w4))
+    return y
+end
+
+function NNlib.∇conv_data!(dx::MtlFloatArray{T, 3}, dy::MtlFloatArray{T, 3},
+                            w::MtlFloatArray{T, 3}, cdims::NNlib.DenseConvDims{1};
+                            kwargs...) where {T}
+    isempty(kwargs) || return NNlib.∇conv_data_im2col!(dx, dy, w, cdims; kwargs...)
+    dx4, w4 = _as_2d(dx), _as_2d(w)
+    NNlib.∇conv_data!(dx4, _as_2d(dy), w4, _cdims_2d(cdims, dx4, w4))
+    return dx
+end
+
+function NNlib.∇conv_filter!(dw::MtlFloatArray{T, 3}, x::MtlFloatArray{T, 3},
+                              dy::MtlFloatArray{T, 3}, cdims::NNlib.DenseConvDims{1};
+                              kwargs...) where {T}
+    isempty(kwargs) || return NNlib.∇conv_filter_im2col!(dw, x, dy, cdims; kwargs...)
+    x4, dw4 = _as_2d(x), _as_2d(dw)
+    NNlib.∇conv_filter!(dw4, x4, _as_2d(dy), _cdims_2d(cdims, x4, dw4))
+    return dw
+end
+
 function supports_mpsgraph_pool(pdims)
     return pdims isa NNlib.PoolDims{2} && !NNlib.ceil_mode(pdims)
 end
