@@ -78,9 +78,16 @@ end
 # `p` arrives converted to `real(eltype(dst))`, which need not be a `Real`: for Reactant's traced
 # arrays it is a `TracedRNumber`, a `Number` (#807).
 
+# Element type in which to draw the random mask. `NNlibForwardDiffExt` overloads it to
+# draw plain numbers for arrays of `ForwardDiff.Dual`, which `rand!` cannot produce (#947).
+_rand_eltype(::Type{T}) where {T} = real(T)
+
 # This is the easy case in that we can safely use the output array for random numbers.
 function _dropout!(rng::AbstractRNG, dst::AbstractArray, src::AbstractArray, p::Number, dims::Colon)
     T = real(eltype(dst))
+    # `rand!` cannot fill `dst` when the mask has another element type, e.g. for `Dual`s:
+    # use the method below, with a mask over every dimension.
+    _rand_eltype(T) === T || return _dropout!(rng, dst, src, p, ntuple(identity, ndims(src)))
     val = convert(T, 1/(1-p))
     rand!(rng, dst)
     ## This is what we want, but it hits a SIMD bug, solved by _fast_broadcast!
@@ -94,7 +101,7 @@ end
 # For other dims, we we do need to allocate something.
 function _dropout!(rng::AbstractRNG, dst::AbstractArray, src::AbstractArray, p::Number, dims)
     T = real(eltype(dst))
-    tmp = similar(dst, T, ntuple(d -> d in dims ? size(src,d) : 1, ndims(src)))
+    tmp = similar(dst, _rand_eltype(T), ntuple(d -> d in dims ? size(src,d) : 1, ndims(src)))
     rand!(rng, tmp)
     val = convert(T, 1/(1-p))
     ## One-pass strategy -- faster on GPU
@@ -113,9 +120,9 @@ function ChainRulesCore.rrule(::typeof(dropout), rng::AbstractRNG, A::AbstractAr
     val = convert(T, 1/(1-p))
     p = convert(T, p)  # avoid Float64 leaking into the broadcast (e.g. on GPU kernels)
     keep = if dims isa Colon
-        similar(A, T, size(A))
+        similar(A, _rand_eltype(T), size(A))
     else
-        similar(A, T, ntuple(d -> d in dims ? size(A,d) : 1, ndims(A)))
+        similar(A, _rand_eltype(T), ntuple(d -> d in dims ? size(A,d) : 1, ndims(A)))
     end
     rand!(rng, keep)
     Y = @. ((keep>p) * val) * A
