@@ -54,7 +54,7 @@
 
         # Second order
         f1(x) = sum(dropout(x, 0.5))
-        @test_broken Zygote.hessian(f1, [1.0,2.0,3.0]) == zeros(3, 3)  # forward over reverse
+        @test Zygote.hessian(f1, [1.0,2.0,3.0]) == zeros(3, 3)  # forward over reverse
         @test Zygote.hessian_reverse(f1, [1.0,2.0,3.0]) == zeros(3, 3)
     end
 
@@ -104,6 +104,23 @@ end
         @test 0.3 < mean(iszero, vals) < 0.7
     end
     @test map(a -> a.x, dropout!(similar(x), x, 0.25)) ⊆ Float32[0, 4/3]
+end
+
+# https://github.com/FluxML/NNlib.jl/issues/947
+@testset "dropout with ForwardDiff.Dual" begin
+    x = randn(Float32, 30, 40)
+    xd = ForwardDiff.Dual.(x, 1f0)
+    for dims in (:, 1)
+        y = dropout(StableRNG(1), xd, 0.5; dims)
+        @test y isa Matrix{eltype(xd)}
+        # The same mask as for plain numbers, and kept entries are scaled by 1/(1-p) = 2
+        # in the value and in the partials alike.
+        @test ForwardDiff.value.(y) == dropout(StableRNG(1), x, 0.5; dims)
+        @test sort(unique(ForwardDiff.partials.(y, 1))) == [0, 2]
+    end
+    y, back = rrule(dropout, StableRNG(1), xd, 0.5)
+    dx = back(one.(y))[3]
+    @test ForwardDiff.value.(dx) == ForwardDiff.partials.(y, 1)
 end
 
 @static if NNLIB_TEST_ENZYME
