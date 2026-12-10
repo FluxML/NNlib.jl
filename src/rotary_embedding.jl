@@ -185,11 +185,34 @@ end
 function rrule(::typeof(rotate_pairs), x::AbstractArray, c::AbstractArray, s::AbstractArray,
                interleaved::Bool)
     function rotate_pairs_pullback(Δ)
-        dx = rotate_pairs(unthunk(Δ), c, s, interleaved, true)
-        return NoTangent(), dx, NO_ROTARY_TABLE_GRAD, NO_ROTARY_TABLE_GRAD, NoTangent()
+        dy = unthunk(Δ)
+        dx = rotate_pairs(dy, c, s, interleaved, true)
+        dc = @thunk rotary_table_grad(dy, x, c, interleaved, false)
+        ds = @thunk rotary_table_grad(dy, x, s, interleaved, true)
+        return NoTangent(), dx, dc, ds, NoTangent()
     end
     return rotate_pairs(x, c, s, interleaved), rotate_pairs_pullback
 end
 
-const NO_ROTARY_TABLE_GRAD = @not_implemented(
-    "the gradient of `apply_rotary_embedding` with respect to the tables")
+# The cotangent of the cosines `t = c` (or with `sine = true`, of the sines `t = s`) of
+# `rotate_pairs`. The pair `(a, b)` becomes `(a c - b s, b c + a s)`, so with the cotangents
+# `(Δa, Δb)` of the output it is `Δa a + Δb b` (or `Δb a - Δa b`), summed over the heads, and
+# over the batch when the tables are shared by the batch elements (`t` of size
+# `(head_dim ÷ 2, seq_len)` rather than `(head_dim ÷ 2, seq_len, batch_size...)`).
+function rotary_table_grad(dy::AbstractArray, x::AbstractArray, t::AbstractArray,
+                           interleaved::Bool, sine::Bool)
+    if interleaved
+        xp, dp = interleaved_pairs(x), interleaved_pairs(dy)
+        a, b = view(xp, 1:1, :, :, :, :), view(xp, 2:2, :, :, :, :)
+        da, db = view(dp, 1:1, :, :, :, :), view(dp, 2:2, :, :, :, :)
+        pair_dim = 1
+    else
+        xp, dp = halved_pairs(x), halved_pairs(dy)
+        a, b = view(xp, :, 1:1, :, :, :), view(xp, :, 2:2, :, :, :)
+        da, db = view(dp, :, 1:1, :, :, :), view(dp, :, 2:2, :, :, :)
+        pair_dim = 2
+    end
+    g = sine ? (@. db * a - da * b) : (@. da * a + db * b)
+    g = reshape(sum(g; dims=(pair_dim, 3)), size(x, 1) ÷ 2, size(x, 3), :)
+    return reshape(length(g) == length(t) ? g : sum(g; dims=3), size(t))
+end

@@ -114,6 +114,14 @@ function rotary_embedding_testsuite(Backend)
                                  test_gpu, compare)
         end
 
+        # with respect to the tables, through `gather`: shared by the batch elements or not
+        for interleaved in (false, true), kws in ((;), (; offset=[1, 2, 3]),
+                                                  (; positions=rand(1:30, 5, 3)))
+            @test test_gradients((c, s) -> apply_rotary_embedding(x, c, s; interleaved, kws...), c, s;
+                                 f_gpu = (c, s) -> apply_rotary_embedding(device(x), c, s; interleaved, kws...),
+                                 test_gpu, compare)
+        end
+
         # Enzyme without runtime activity, for any of `x` and the tables constant
         if NNLIB_TEST_ENZYME && !test_gpu
             w = randn(T, size(x))
