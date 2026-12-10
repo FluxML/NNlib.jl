@@ -51,4 +51,16 @@ function _bilinear_dual(f::F, ::Type{Dual{Tag,V,P}}, a, b, args...; kwargs...) w
     return make_dual.(y, partials...)
 end
 
+# Dual numbers in an optional argument of `ssd_scan` or `gated_delta_rule` (`D`,
+# `initial_state`) are carried through, see `NNlib.dual_eltype`.
+NNlib.dual_eltype(x::AbstractArray{<:ForwardDiff.Dual}) = eltype(x)
+
+# A scan output of dual numbers, from a dual in another argument than `x`, as duals at the
+# precision of `x`, consistent with a dual `x` and with the plain call.
+NNlib.scan_output(y::AbstractArray{<:ForwardDiff.Dual}, x::AbstractArray{<:AbstractFloat}) =
+    with_value_type(eltype(y), eltype(x)).(y)
+with_value_type(::Type{ForwardDiff.Dual{Tg,V,N}}, ::Type{S}) where {Tg,V,N,S} =
+    ForwardDiff.Dual{Tg,with_value_type(V, S),N}
+with_value_type(::Type{<:Real}, ::Type{S}) where {S} = S
+
 end
