@@ -212,7 +212,8 @@ function ctc_alpha(ŷ::CuArray, y)
   return (loss=-1 * logsumexp(alphas[end-1:end]), alpha=alphas, z′=z′, yhat=ŷ, nRepeats=nRepeats)
 end
 
-ctc_loss(ŷ::CuArray, y) = ctc_alpha(ŷ::CuArray, y).loss
+# an empty target needs no dynamic program: NNlib's generic path launches no DP kernels
+ctc_loss(ŷ::CuArray, y) = isempty(y) ? NNlib.ctc_loss_empty(ŷ) : ctc_alpha(ŷ::CuArray, y).loss
 
 function ∇ctc_loss(ŷ::CuArray, y, out)
   loss, alphas, z′, ŷ, nRepeats = out
