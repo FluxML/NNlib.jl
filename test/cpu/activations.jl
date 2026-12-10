@@ -130,7 +130,7 @@ end
         a == softsign && continue
         @test !isnan(a(Inf32))
 
-        a in [gelu, gelu_tanh, gelu_sigmoid, gelu_erf, quick_gelu, swish, hardswish, logcosh, mish] && continue
+        a in [gelu, gelu_tanh, gelu_sigmoid, gelu_erf, quick_gelu, swish, hardswish, mish] && continue
         @test !isnan(a(-Inf32))
     end
 end
@@ -217,6 +217,38 @@ end
 end
 
 @test logcosh(1_000.0) + log(2) == 1_000.0
+
+@testset "logcosh is even" begin
+    for T in (Float16, Float32, Float64)
+        @test logcosh(T(-Inf)) === logcosh(T(Inf)) === T(Inf)
+        @test logcosh(-floatmax(T)) === logcosh(floatmax(T))
+        xs = T[0.5, 3, 20, 1000]
+        @test logcosh.(-xs) == logcosh.(xs)
+    end
+    @test logcosh(-2f38) === 2f38 - Float32(log(2))
+    @test logcosh(-1_000.0) + log(2) == 1_000.0
+    @test isnan(logcosh(-NaN))
+    @test gradient(logcosh, -Inf)[1] == -1
+    @test gradient(logcosh, -3.0)[1] ≈ tanh(-3.0)
+    @test ForwardDiff.derivative(logcosh, -3.0) ≈ tanh(-3.0)
+    @test ForwardDiff.derivative(logcosh, 0.0) == 0
+    # second derivative is `sech(x)^2`, which is `1` at both signed zeros
+    d2(x) = ForwardDiff.derivative(t -> ForwardDiff.derivative(logcosh, t), x)
+    for T in (Float32, Float64)
+        @test d2(zero(T)) === one(T)
+        @test d2(-zero(T)) === one(T)
+        @test d2(T(-3)) ≈ sech(T(-3))^2
+        @test d2(T(3)) ≈ sech(T(3))^2
+    end
+    # complex input: `cosh` is even on ℂ, so the same reflection applies
+    for T in (Float32, Float64)
+        @test logcosh(Complex{T}(-Inf, 0.5)) === Complex{T}(Inf, -0.5)
+        @test logcosh(Complex{T}(Inf, 0.5)) === Complex{T}(Inf, 0.5)
+        zs = Complex{T}[0.3 + 0.7im, -2 + 1.5im, 5 - 3im, -40 + 0.2im]
+        @test logcosh.(-zs) ≈ logcosh.(zs)
+        @test exp.(logcosh.(zs[1:3])) ≈ cosh.(zs[1:3])
+    end
+end
 
 @testset "hardsigmoid" begin
     @test hardsigmoid(0.3) == max(0,min(1,(0.3+3)/6))
