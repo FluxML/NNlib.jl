@@ -27,4 +27,22 @@
     @test ctc_loss(x, y) ≈ -sum(logsoftmax(x)[end, :])
     @test gradient(ctc_loss, x, y)[1] ≈ softmax(x) .- [0, 0, 1]
   end
+
+  # a long Float32 input: the gradient is the log-softmax pullback of the blank row
+  x = rand(rng, Float32, 10, 1024)
+  blank_onehot = (1:10) .== 10
+  @test ctc_loss(x, y) ≈ -sum(logsoftmax(x)[end, :])
+  ghat = gradient(ctc_loss, x, y)[1]
+  @test eltype(ghat) == Float32
+  @test ghat ≈ softmax(x) .- blank_onehot rtol=0 atol=1e-6
+  # the pullback is scaled by the incoming sensitivity
+  _, back = Zygote.pullback(ctc_loss, x, y)
+  @test back(2f0)[1] ≈ 2 .* (softmax(x) .- blank_onehot) rtol=0 atol=2e-6
+
+  # a masked blank makes the empty target impossible: infinite loss, finite gradient
+  x = Float32[0 0; -Inf 0]
+  @test ctc_loss(x, y) === Inf32
+  ghat = gradient(ctc_loss, x, y)[1]
+  @test all(isfinite, ghat)
+  @test ghat ≈ Float32[1 0.5; -1 -0.5]
 end

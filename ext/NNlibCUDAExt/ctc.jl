@@ -209,11 +209,11 @@ function ctc_alpha(ŷ::CuArray, y)
   nRepeats = count_repeats(Adapt.adapt(Array, y))
   nThreads = min(U′, MAX_THREADS)
   @cuda blocks=1 threads=nThreads compute_alpha_kernel(ŷ, length(y), T, nRepeats, ycu, z′, alphas, blank)
-  # the last two rows of the last column; an empty target has only one row
-  return (loss=-1 * logsumexp(alphas[max(1, U′-1):U′, T]), alpha=alphas, z′=z′, yhat=ŷ, nRepeats=nRepeats)
+  return (loss=-1 * logsumexp(alphas[end-1:end]), alpha=alphas, z′=z′, yhat=ŷ, nRepeats=nRepeats)
 end
 
-ctc_loss(ŷ::CuArray, y) = ctc_alpha(ŷ::CuArray, y).loss
+# an empty target needs no dynamic program: NNlib's generic path launches no DP kernels
+ctc_loss(ŷ::CuArray, y) = isempty(y) ? NNlib.ctc_loss_empty(ŷ) : ctc_alpha(ŷ::CuArray, y).loss
 
 function ∇ctc_loss(ŷ::CuArray, y, out)
   loss, alphas, z′, ŷ, nRepeats = out

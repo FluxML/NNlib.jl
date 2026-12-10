@@ -43,9 +43,7 @@ function ctc_alpha(ŷ::AbstractArray, y)
 
   α = fill(log(typed_zero), U′, T)
   α[1,1] = ŷ[blank, 1]
-  if U′ > 1
-    α[2,1] = ŷ[z′[2], 1]
-  end
+  α[2,1] = ŷ[z′[2], 1]
   for t=2:T
     bound = max(1, U′ - 2(T - t) - 1)
     for u=bound:U′
@@ -62,9 +60,7 @@ function ctc_alpha(ŷ::AbstractArray, y)
     α[u,t] += ŷ[z′[u], t]
     end
   end
-  # with an empty target, the only path is all blanks and α has a single row
-  loss = U′ == 1 ? -α[1, T] : -1 * logaddexp(α[end,T], α[end-1, T])
-  return (loss=loss, alpha=α, zprime=z′, logsoftyhat=ŷ)
+  return (loss=-1 * logaddexp(α[end,T], α[end-1, T]), alpha=α, zprime=z′, logsoftyhat=ŷ)
 end
   
 function ∇ctc_loss(ŷ::AbstractArray, y, out)
@@ -79,9 +75,7 @@ function ∇ctc_loss(ŷ::AbstractArray, y, out)
   # Fill bottom-right corner so bounding errors can be avoided
   # by starting `u` at `U′-1`
   β[U′, T] = typed_zero
-  if U′ > 1
-    β[U′-1, T] = typed_zero
-  end
+  β[U′-1, T] = typed_zero
   
   # start at T-1 so that β(T, u) = log(0) for all u < U′ - 1
   for t=(T-1):-1:1
@@ -131,10 +125,34 @@ time-alignment of the output (e.g., letters) is not needed to
 solve the problem. See [Graves et al. (2006)](https://www.cs.toronto.edu/~graves/icml_2006.pdf)
 or [Graves (2012)](https://www.cs.toronto.edu/~graves/preprint.pdf#chapter.7)
 for mathematical details.
+
+An empty target `y` is allowed: its only alignment is the blank at every
+time step.
 """
-ctc_loss(ŷ::AbstractArray, y) = ctc_alpha(ŷ, y).loss
+ctc_loss(ŷ::AbstractArray, y) = isempty(y) ? ctc_loss_empty(ŷ) : ctc_alpha(ŷ, y).loss
+
+# With an empty target the only alignment is the blank at every time step, so the loss
+# is minus the sum of the blank row of `logsoftmax(ŷ)`, and its gradient is the
+# log-softmax pullback of that row: `softmax(ŷ)` minus one in the blank row. No dynamic
+# program is needed, and only `logsoftmax`, `softmax` and broadcasting are used, so the
+# CUDA extension shares these methods.
+function ctc_loss_empty(ŷ)
+  blank = size(ŷ, 1)
+  return -sum(logsoftmax(ŷ)[blank:blank, :])
+end
+
+function ∇ctc_loss_empty(ŷ)
+  blank = size(ŷ, 1)
+  grads = softmax(ŷ)
+  grads[blank:blank, :] .-= 1
+  return grads
+end
 
 function ChainRulesCore.rrule(::typeof(ctc_loss), ŷ, y)
+  if isempty(y)
+    ctc_loss_empty_pullback(Δ) = (NoTangent(), Δ .* ∇ctc_loss_empty(ŷ), NoTangent())
+    return ctc_loss_empty(ŷ), ctc_loss_empty_pullback
+  end
   tmp = ctc_alpha(ŷ, y)
   ctc_loss_pullback(Δ) = (NoTangent(), Δ .* ∇ctc_loss(ŷ, y, tmp), NoTangent())
   return tmp.loss, ctc_loss_pullback

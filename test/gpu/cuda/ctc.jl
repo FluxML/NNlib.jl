@@ -53,4 +53,13 @@ end
   @test ctc_loss(x_cu, Int[]) ≈ ctc_loss(x, Int[])
   ghat = gradient(ctc_loss, x_cu, Int[])[1] |> collect
   @test ghat ≈ gradient(ctc_loss, x, Int[])[1] rtol=1e-5 atol=1e-5
+
+  # an empty target with a single time step, and with a masked blank
+  for x in (rand(Float32, 10, 1), Float32[0 0; -Inf 0])
+    x_cu = CuArray(x)
+    @test ctc_loss(x_cu, Int[]) ≈ ctc_loss(x, Int[])
+    ghat = gradient(ctc_loss, x_cu, Int[])[1] |> collect
+    @test all(isfinite, ghat)
+    @test ghat ≈ gradient(ctc_loss, x, Int[])[1] rtol=1e-5 atol=1e-6
+  end
 end
