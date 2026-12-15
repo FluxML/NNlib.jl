@@ -435,12 +435,13 @@ end
 function rrule(::typeof(scatter!), op, dst::AbstractArray, src::AbstractArray, idx::AbstractArray;
                checkbounds::Bool = true)
     dst_old = copy(dst)
-    scatter!(op, dst, src, idx; checkbounds)
+    # Keep the return value of scatter! on the data path for nested AD.
+    y = scatter!(op, dst, src, idx; checkbounds)
     function scatter!_pullback(Δ)
         Δ = unthunk(Δ)
-        return (NoTangent(), NoTangent(), ∇scatter!(op, Δ, dst_old, dst, src, idx)..., NoTangent())
+        return (NoTangent(), NoTangent(), ∇scatter!(op, Δ, dst_old, y, src, idx)..., NoTangent())
     end
-    dst, scatter!_pullback
+    y, scatter!_pullback
 end
 
 # the result of `*` and `/` is `init` times (or over) the product of the sources
