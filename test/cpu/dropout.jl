@@ -117,10 +117,12 @@ end
         # in the value and in the partials alike.
         @test ForwardDiff.value.(y) == dropout(StableRNG(1), x, 0.5; dims)
         @test sort(unique(ForwardDiff.partials.(y, 1))) == [0, 2]
+        y, back = rrule(dropout, StableRNG(1), xd, 0.5; dims)
+        dx = back(one.(y))[3]
+        @test ForwardDiff.value.(dx) == ForwardDiff.partials.(y, 1)
     end
-    y, back = rrule(dropout, StableRNG(1), xd, 0.5)
-    dx = back(one.(y))[3]
-    @test ForwardDiff.value.(dx) == ForwardDiff.partials.(y, 1)
+    # Nested duals
+    @test ForwardDiff.hessian(v -> sum(dropout(StableRNG(1), v, 0.5)), [1.0, 2.0, 3.0]) == zeros(3, 3)
 end
 
 @static if NNLIB_TEST_ENZYME

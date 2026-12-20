@@ -11,7 +11,7 @@ NNlib.within_gradient(x::AbstractArray{<:Dual}) = true
 NNlib._value(x::Dual) = ForwardDiff.value(x)
 
 # `dropout` draws its random mask in the value type, as `rand!` cannot produce `Dual`s.
-NNlib._rand_eltype(::Type{D}) where {D<:Dual} = ForwardDiff.valtype(D)
+NNlib._rand_eltype(::Type{Dual{T,V,N}}) where {T,V,N} = NNlib._rand_eltype(V)
 
 function NNlib._bilinear(f::F, a::AbstractArray{D}, b::AbstractArray{<:Real},
                          args...; kwargs...) where {F,D<:Dual}

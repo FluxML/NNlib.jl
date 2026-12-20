@@ -80,7 +80,7 @@ end
 
 # Element type in which to draw the random mask. `NNlibForwardDiffExt` overloads it to
 # draw plain numbers for arrays of `ForwardDiff.Dual`, which `rand!` cannot produce (#947).
-_rand_eltype(::Type{T}) where {T} = real(T)
+_rand_eltype(::Type{T}) where {T} = T
 
 # This is the easy case in that we can safely use the output array for random numbers.
 function _dropout!(rng::AbstractRNG, dst::AbstractArray, src::AbstractArray, p::Number, dims::Colon)
