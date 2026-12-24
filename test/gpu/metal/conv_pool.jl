@@ -67,7 +67,7 @@ end
 
         for (x, w, groups) in configs, flipkernel in (false, true)
             cdims = DenseConvDims(size(x), size(w); stride=2, padding=(1, 0),
-                                  dilation=1, groups, flipkernel)
+                                  dilation=2, groups, flipkernel)
 
             y = conv(x, w, cdims)
             @test Array(conv(DEVICE(x), DEVICE(w), cdims)) ≈ y
