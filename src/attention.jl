@@ -660,6 +660,16 @@ function apply_attn_mask(logits, mask)
     ifelse.(mask, logits, neginf)
 end
 
+# Zygote does not infer the gradient of the broadcast.
+function rrule(::typeof(apply_attn_mask), logits, mask::AbstractArray)
+    function apply_attn_mask_pullback(Δ)
+        Δ = unthunk(Δ)
+        dlogits = _unbroadcast(ifelse.(mask, Δ, zero(eltype(Δ))), logits)
+        return NoTangent(), dlogits, NoTangent()
+    end
+    return apply_attn_mask(logits, mask), apply_attn_mask_pullback
+end
+
 # Zeroing the weights of the padded queries zeroes the attention output there too.
 apply_query_lengths(α, q_lengths::Nothing) = α
 
