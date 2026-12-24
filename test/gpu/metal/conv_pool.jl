@@ -91,6 +91,30 @@ end
     end
 end
 
+@testset "conv with alpha and beta" begin
+    for T in (Float16, Float32), (xsize, wsize) in (((9, 2, 3), (3, 2, 4)),
+                                                    ((7, 6, 2, 3), (3, 2, 2, 4)))
+        x, w = randn(T, xsize), randn(T, wsize)
+        cdims = DenseConvDims(x, w; stride=2, padding=1)
+        y = conv(x, w, cdims)
+        dy = randn(T, size(y))
+
+        for (f!, out, in1, in2) in ((conv!, y, x, w), (∇conv_data!, x, dy, w),
+                                    (∇conv_filter!, w, x, dy))
+            res = f!(similar(out), in1, in2, cdims)
+            for (alpha, beta) in ((1, 0), (2, 0), (1, 1), (2, -3))
+                # With `beta = 0` the output is not read, whatever it contains.
+                out0 = iszero(beta) ? fill(T(NaN), size(out)) : randn(T, size(out))
+                gout = DEVICE(out0)
+                @test f!(gout, DEVICE(in1), DEVICE(in2), cdims;
+                         alpha=T(alpha), beta=T(beta)) === gout
+                expected = iszero(beta) ? alpha .* res : alpha .* res .+ beta .* out0
+                @test Array(gout) ≈ expected
+            end
+        end
+    end
+end
+
 @testset "depthwise conv" begin
     for T in (Float16, Float32)
         x = randn(T, 7, 6, 4, 3)
