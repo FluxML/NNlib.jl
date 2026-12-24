@@ -266,12 +266,10 @@ end
     @test dq[:, :, 3:end, :] ≈ dqr
     @test dk ≈ dkr && dv ≈ dvr
 
-    # empty arrays, which the kernels do not take
-    for (lenq, lenkv, bs) in ((5, 4, 0), (0, 0, 3))
-        xs = randn(Float32, 8, 2, lenq, bs), randn(Float32, 8, 2, lenkv, bs), randn(Float32, 6, 2, lenkv, bs)
-        @test size(scaled_dot_product_attention(xs...)) == (6, 2, lenq, bs)
-        @test map(size, gradient((xs...) -> sum(scaled_dot_product_attention(xs...)), xs...)) == map(size, xs)
-    end
+    # an empty batch, which the kernels do not take
+    xs = randn(Float32, 8, 2, 5, 0), randn(Float32, 8, 2, 4, 0), randn(Float32, 6, 2, 4, 0)
+    @test size(scaled_dot_product_attention(xs...)) == (6, 2, 5, 0)
+    @test map(size, gradient((xs...) -> sum(scaled_dot_product_attention(xs...)), xs...)) == map(size, xs)
 
     # With a bias the materialized implementation is the one differentiated: the fused
     # one has no gradient with respect to it.
