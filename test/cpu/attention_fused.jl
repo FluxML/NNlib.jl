@@ -130,6 +130,22 @@ end
     end
 end
 
+@testset "inferred gradient" begin
+    loss(q, k, v) = sum(abs2, scaled_dot_product_attention(q, k, v))
+    causal_loss(q, k, v) = sum(abs2, scaled_dot_product_attention(q, k, v; is_causal=true))
+    masked_loss(x, mask) = sum(abs2, NNlib.apply_attn_mask(x, mask))
+    q, k, v = ntuple(_ -> randn(Float32, 8, 2, 5, 2), 3)
+    mask = rand(Bool, 8, 2)
+    @test gradient(x -> masked_loss(x, mask), q)[1] == 2 .* q .* mask
+    # earlier versions do not infer the gradient of a loss that branches (FluxML/Zygote.jl#1820)
+    if pkgversion(Zygote) >= v"0.7.24"
+        T = typeof(q)
+        @test (@inferred gradient(loss, q, k, v)) isa Tuple{T,T,T}
+        @test (@inferred gradient(causal_loss, q, k, v)) isa Tuple{T,T,T}
+        @test (@inferred gradient(masked_loss, q, mask)) isa Tuple{T,Nothing}
+    end
+end
+
 @testset "fused gradient" begin
     # Under Zygote the fused implementation takes its rule, and the materialized one is
     # differentiated through.
@@ -249,6 +265,13 @@ end
     @test all(iszero, dq[:, :, 1:2, :])
     @test dq[:, :, 3:end, :] ≈ dqr
     @test dk ≈ dkr && dv ≈ dvr
+
+    # empty arrays, which the kernels do not take
+    for (lenq, lenkv, bs) in ((5, 4, 0), (0, 0, 3))
+        xs = randn(Float32, 8, 2, lenq, bs), randn(Float32, 8, 2, lenkv, bs), randn(Float32, 6, 2, lenkv, bs)
+        @test size(scaled_dot_product_attention(xs...)) == (6, 2, lenq, bs)
+        @test map(size, gradient((xs...) -> sum(scaled_dot_product_attention(xs...)), xs...)) == map(size, xs)
+    end
 
     # With a bias the materialized implementation is the one differentiated: the fused
     # one has no gradient with respect to it.
