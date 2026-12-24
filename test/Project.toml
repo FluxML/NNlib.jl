@@ -2,8 +2,9 @@
 NNlib = {path = ".."}
 
 [compat]
-# 0.13.230 breaks custom rules: unpin once EnzymeAD/Enzyme.jl#4389 is released
-Enzyme = "=0.13.229"
+# 0.13.230 breaks custom rules: unpin once EnzymeAD/Enzyme.jl#4389 is released.
+# Not `=0.13.229`, as Reactant needs an older version (LLVM 9).
+Enzyme = "0.13.0 - 0.13.229"
 KernelAbstractions = "0.9.42, 0.10"
 ParallelTestRunner = "2"
 ReverseDiff = "1.17.0"

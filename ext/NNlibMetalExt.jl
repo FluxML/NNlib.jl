@@ -115,49 +115,37 @@ function NNlib.∇logsoftmax!(dx::MtlFloatArray{T, N}, dy::MtlFloatArray{T, N},
     return Metal.MPSGraphs.graph_logsoftmax_grad!(dx, dy, y; dims)
 end
 
-function supports_mpsgraph_conv(cdims)
-    return cdims isa NNlib.DenseConvDims{2}
-end
-
-function NNlib.conv!(y::MtlFloatArray{T, 4}, x::MtlFloatArray{T, 4},
-                     w::MtlFloatArray{T, 4}, cdims::NNlib.DenseConvDims{2};
-                     kwargs...) where {T<:MtlFloat}
-    if supports_mpsgraph_conv(cdims) && isempty(kwargs)
-        return Metal.MPSGraphs.graph_conv!(y, x, w; stride=NNlib.stride(cdims),
-                                           padding=NNlib.padding(cdims),
-                                           dilation=NNlib.dilation(cdims),
-                                           groups=NNlib.groupcount(cdims),
-                                           flipkernel=NNlib.flipkernel(cdims))
-    else
-        return NNlib.conv_im2col!(y, x, w, cdims; kwargs...)
+# MPSGraph overwrites its output, so `alpha` and `beta` are applied separately.
+function mpsgraph_conv!(op!::F, out::MtlArray{T}, in1, in2, cdims, alpha, beta) where {F, T}
+    res = iszero(beta) ? out : similar(out)
+    op!(res, in1, in2; stride=NNlib.stride(cdims), padding=NNlib.padding(cdims),
+        dilation=NNlib.dilation(cdims), groups=NNlib.groupcount(cdims),
+        flipkernel=NNlib.flipkernel(cdims))
+    if !iszero(beta)
+        out .= T(alpha) .* res .+ T(beta) .* out
+    elseif !isone(alpha)
+        out .*= T(alpha)
     end
+    return out
 end
 
-function NNlib.∇conv_data!(dx::MtlFloatArray{T, 4}, dy::MtlFloatArray{T, 4},
-                            w::MtlFloatArray{T, 4}, cdims::NNlib.DenseConvDims{2};
+for (f, op) in ((:conv!, :graph_conv!), (:∇conv_data!, :graph_conv_data_grad!),
+                (:∇conv_filter!, :graph_conv_filter_grad!))
+    @eval function NNlib.$f(out::MtlFloatArray{T, 4}, in1::MtlFloatArray{T, 4},
+                            in2::MtlFloatArray{T, 4}, cdims::NNlib.DenseConvDims{2};
+                            alpha=1, beta=0) where {T<:MtlFloat}
+        return mpsgraph_conv!(MPSGraphs.$op, out, in1, in2, cdims, alpha, beta)
+    end
+
+    # 1D convolutions run as 2D ones: the generic im2col path calls CPU BLAS with Metal pointers.
+    @eval function NNlib.$f(out::MtlFloatArray{T, 3}, in1::MtlFloatArray{T, 3},
+                            in2::MtlFloatArray{T, 3}, cdims::NNlib.DenseConvDims{1};
                             kwargs...) where {T<:MtlFloat}
-    if supports_mpsgraph_conv(cdims) && isempty(kwargs)
-        return Metal.MPSGraphs.graph_conv_data_grad!(dx, dy, w; stride=NNlib.stride(cdims),
-                                                     padding=NNlib.padding(cdims),
-                                                     dilation=NNlib.dilation(cdims),
-                                                     groups=NNlib.groupcount(cdims),
-                                                     flipkernel=NNlib.flipkernel(cdims))
-    else
-        return NNlib.∇conv_data_im2col!(dx, dy, w, cdims; kwargs...)
-    end
-end
-
-function NNlib.∇conv_filter!(dw::MtlFloatArray{T, 4}, x::MtlFloatArray{T, 4},
-                              dy::MtlFloatArray{T, 4}, cdims::NNlib.DenseConvDims{2};
-                              kwargs...) where {T<:MtlFloat}
-    if supports_mpsgraph_conv(cdims) && isempty(kwargs)
-        return Metal.MPSGraphs.graph_conv_filter_grad!(dw, x, dy; stride=NNlib.stride(cdims),
-                                                       padding=NNlib.padding(cdims),
-                                                       dilation=NNlib.dilation(cdims),
-                                                       groups=NNlib.groupcount(cdims),
-                                                       flipkernel=NNlib.flipkernel(cdims))
-    else
-        return NNlib.∇conv_filter_im2col!(dw, x, dy, cdims; kwargs...)
+        NNlib.$f(NNlib.insert_singleton_spatial_dimension(out),
+                 NNlib.insert_singleton_spatial_dimension(in1),
+                 NNlib.insert_singleton_spatial_dimension(in2),
+                 NNlib.insert_singleton_spatial_dimension(cdims); kwargs...)
+        return out
     end
 end
 
