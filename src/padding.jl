@@ -168,6 +168,18 @@ function single_pad_dim(dims)
   return Int(only(dims))
 end
 
+# Pad one dimension after the other with `f(x, (l, r), Val(d))`. By recursion rather than in a
+# loop, where `d` isn't a compile-time constant and the output is inferred as `Any` (Flux#2926).
+@inline function pad_each_dim(f, x::AbstractArray, pad::NTuple{M,Int}, dims) where M
+  length(dims) == M ÷ 2 ||
+    throw(ArgumentError("The number of dims should be equal to the number of padding dimensions"))
+  return _pad_each_dim(f, x, pad, Tuple(dims))
+end
+
+@inline _pad_each_dim(f, x, pad::Tuple, ::Tuple{}) = x
+@inline _pad_each_dim(f, x, pad::Tuple, dims::Tuple) =
+  _pad_each_dim(f, f(x, (pad[1], pad[2]), Val(Int(dims[1]))), Base.tail(Base.tail(pad)), Base.tail(dims))
+
 """
     pad_repeat(x, pad::Tuple; [dims])
     pad_repeat(x, pad::Int; [dims])
@@ -203,15 +215,9 @@ julia> pad_repeat(r, (1,2,3,4))
  3  3  3  3  6  9  9  9  9  9
 ```
 """
-function pad_repeat(x::AbstractArray, pad::NTuple{M,Int}; 
-                    dims = 1:M÷2) where M
-  length(dims) == M ÷ 2 ||
-    throw(ArgumentError("The number of dims should be equal to the number of padding dimensions"))
-  for (i, d) in enumerate(dims)
-    x = pad_repeat(x, (pad[2i-1], pad[2i]); dims=d)
-  end  
-  return x
-end
+@inline pad_repeat(x::AbstractArray, pad::NTuple{M,Int};
+                    dims = ntuple(identity, Val(M÷2))) where M =
+  pad_each_dim(_pad_repeat, x, pad, dims)
 
 # `dims` is forwarded as a `Val` so that `selectdim` and `cat` have a
 # compile-time-constant dimension and the method stays type-stable (see #702).
@@ -272,15 +278,9 @@ julia> pad_reflect(r, (1,2,1,2))
  4  1  4  7  4  1
 ```
 """
-function pad_reflect(x::AbstractArray, pad::NTuple{M,Int};
-                     dims=1:M÷2) where M
-  length(dims) == M ÷ 2 ||
-    throw(ArgumentError("The number of dims should be equal to the number of padding dimensions"))
-  for (i, d) in enumerate(dims)
-    x = pad_reflect(x, (pad[2i-1], pad[2i]); dims = d)
-  end
-  return x
-end
+@inline pad_reflect(x::AbstractArray, pad::NTuple{M,Int};
+                    dims = ntuple(identity, Val(M÷2))) where M =
+  pad_each_dim(_pad_reflect, x, pad, dims)
 
 # `dims` is forwarded as a `Val` so that `selectdim` and `cat` below have a
 # compile-time-constant dimension. Otherwise the return type of `cat(...; dims)`
@@ -340,15 +340,9 @@ julia> pad_symmetric(r, (1,2,1,2))
  2  2  5  8  8  5
 ```
 """
-function pad_symmetric(x::AbstractArray, pad::NTuple{M,Int};
-                     dims=1:M÷2) where M
-  length(dims) == M ÷ 2 ||
-    throw(ArgumentError("The number of dims should be equal to the number of padding dimensions"))
-  for (i, d) in enumerate(dims)
-    x = pad_symmetric(x, (pad[2i-1], pad[2i]); dims = d)
-  end
-  return x
-end
+@inline pad_symmetric(x::AbstractArray, pad::NTuple{M,Int};
+                    dims = ntuple(identity, Val(M÷2))) where M =
+  pad_each_dim(_pad_symmetric, x, pad, dims)
 
 # `dims` is forwarded as a `Val` so that `selectdim` and `cat` have a
 # compile-time-constant dimension and the method stays type-stable (see #702).
@@ -406,16 +400,9 @@ julia> pad_circular(r, (1,2,1,2))
  8  2  5  8  2  5
 ```
 """
-function pad_circular(x::AbstractArray, pad::NTuple{M,Int}; 
-                     dims=1:M÷2) where M
-  length(dims) == M ÷ 2 ||
-    throw(ArgumentError("The number of dims should be equal to the number of padding dimensions"))
-
-  for (i, d) in enumerate(dims)
-    x = pad_circular(x, (pad[2i-1], pad[2i]); dims = d)
-  end  
-  return x
-end
+@inline pad_circular(x::AbstractArray, pad::NTuple{M,Int};
+                    dims = ntuple(identity, Val(M÷2))) where M =
+  pad_each_dim(_pad_circular, x, pad, dims)
 
 # `dims` is forwarded as a `Val` so that `selectdim` and `cat` have a
 # compile-time-constant dimension and the method stays type-stable (see #702).
@@ -437,12 +424,12 @@ end
 # Convenience methods for symmetric and homogeneous padding.
 # `@inline` so a literal scalar `dims` (e.g. `pad_reflect(x, n; dims=1)` from
 # `stft`) constant-propagates into the type-stable `Val`-based kernels above.
-@inline pad_repeat(x::AbstractArray{F,N}, pad::Int; dims=1:N-2) where {F,N} =
+@inline pad_repeat(x::AbstractArray{F,N}, pad::Int; dims=ntuple(identity, Val(max(N-2, 0)))) where {F,N} =
   pad_repeat(x, ntuple(_ -> pad, 2length(dims)); dims = dims)
-@inline pad_reflect(x::AbstractArray{F,N}, pad::Int; dims=1:N-2) where {F,N} =
+@inline pad_reflect(x::AbstractArray{F,N}, pad::Int; dims=ntuple(identity, Val(max(N-2, 0)))) where {F,N} =
   pad_reflect(x, ntuple(_ -> pad, 2length(dims)); dims = dims)
-@inline pad_symmetric(x::AbstractArray{F,N}, pad::Int; dims=1:N-2) where {F,N} =
+@inline pad_symmetric(x::AbstractArray{F,N}, pad::Int; dims=ntuple(identity, Val(max(N-2, 0)))) where {F,N} =
   pad_symmetric(x, ntuple(_ -> pad, 2length(dims)); dims = dims)
-@inline pad_circular(x::AbstractArray{F,N}, pad::Int; dims=1:N-2) where {F,N} =
+@inline pad_circular(x::AbstractArray{F,N}, pad::Int; dims=ntuple(identity, Val(max(N-2, 0)))) where {F,N} =
   pad_circular(x, ntuple(_ -> pad, 2length(dims)); dims = dims)
 
