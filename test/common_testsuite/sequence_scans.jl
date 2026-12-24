@@ -225,4 +225,51 @@ function sequence_scans_testsuite(Backend)
             end
         end
     end
+
+    # Dual numbers in an argument other than `x` or `v` (FluxML/NNlib.jl#917), as from
+    # ForwardDiff or `Zygote.hessian`: the generic path on the CPU
+    !test_gpu && @testset "dual numbers" begin
+        # a dual output through Zygote, with duals only in `D` (the skip connection)
+        x, dt, A, B, C, D, S0 = ssd_inputs(2, 2, 3, 1, 5, 1)
+        fD = D -> sum(abs2, NNlib.ssd_scan(x, dt, A, B, C; D, initial_state=S0, chunk_size=4)[1])
+        @test Zygote.hessian(fD, D) ≈ ForwardDiff.hessian(fD, D)
+        # duals in `initial_state` promote the scan type, and the output is cast back
+        fS = S0 -> sum(abs2, NNlib.ssd_scan(x, dt, A, B, C; D, initial_state=S0, chunk_size=4)[1])
+        @test ForwardDiff.gradient(fS, S0) ≈ Zygote.gradient(fS, S0)[1]
+        q, k, v, g, beta, S0 = delta_inputs(3, 1, 2, 2, 5, 1)
+        fS = S0 -> sum(abs2, NNlib.gated_delta_rule(q, k, v, g, beta; initial_state=S0, chunk_size=4)[1])
+        @test ForwardDiff.gradient(fS, S0) ≈ Zygote.gradient(fS, S0)[1]
+
+        # other element types of `D` and `initial_state` are converted to the scan type, e.g.
+        # a real-valued `ComplexF32` to `Float32`
+        x, dt, A, B, C, D, S0 = map(a -> Float32.(a), ssd_inputs(2, 2, 3, 1, 5, 1))
+        y, S = NNlib.ssd_scan(x, dt, A, B, C; D, initial_state=S0, chunk_size=4)
+        yc, Sc = NNlib.ssd_scan(x, dt, A, B, C; D=ComplexF32.(D), initial_state=ComplexF32.(S0), chunk_size=4)
+        @test yc ≈ y && eltype(yc) == Float32
+        @test Sc ≈ S && eltype(Sc) == Float32
+        q, k, v, g, beta, S0 = map(a -> Float32.(a), delta_inputs(3, 1, 2, 2, 5, 1))
+        o, S = NNlib.gated_delta_rule(q, k, v, g, beta; initial_state=S0, chunk_size=4)
+        oc, Sc = NNlib.gated_delta_rule(q, k, v, g, beta; initial_state=ComplexF32.(S0), chunk_size=4)
+        @test oc ≈ o && eltype(oc) == Float32
+        @test Sc ≈ S && eltype(Sc) == Float32
+
+        # the output keeps the precision of `x` (or `v`) under ForwardDiff: `1.0001` is `1` in Float16
+        x16, o32 = fill(Float16(1), 1, 1, 1, 1), ones(Float32, 1, 1, 1, 1)
+        y1(c) = NNlib.ssd_scan(x16, ones(Float32, 1, 1, 1), Float32[-1], o32, fill(c, 1, 1, 1, 1))[1][1]
+        @test y1(1.0001f0) === Float16(1)
+        yd = y1(ForwardDiff.Dual(1.0001f0, 1f0))
+        @test ForwardDiff.value(yd) == 1 && ForwardDiff.partials(yd)[1] ≈ 1
+        @test ForwardDiff.valtype(yd) == Float16
+        gated(c) = (y = y1(c); y > 1.00005 ? 10y : y)
+        @test ForwardDiff.derivative(gated, 1.0001f0) ≈ 1
+        # Float16 arithmetic after the scan doesn't flip the branch either
+        gated2(c) = (z = y1(c) + Float16(0.0004); z > 1.0002 ? 10z : z)
+        @test gated2(1.0001f0) == 1
+        @test ForwardDiff.derivative(gated2, 1.0001f0) ≈ 1
+        od(s) = NNlib.gated_delta_rule(ones(Float32, 1, 1, 1, 1), ones(Float32, 1, 1, 1, 1),
+                                       fill(Float16(1), 1, 1, 1, 1), zeros(Float32, 1, 1, 1),
+                                       zeros(Float32, 1, 1, 1); scale=1, initial_state=fill(s, 1, 1, 1, 1))[1][1]
+        @test od(1.0001f0) === Float16(1)
+        @test ForwardDiff.value(od(ForwardDiff.Dual(1.0001f0, 1f0))) == 1
+    end
 end

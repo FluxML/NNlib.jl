@@ -251,6 +251,8 @@ function scatter_testsuite(Backend)
                 f(x) = sum(abs2, scatter(op, x, [1, 1, 2]))
                 @test Zygote.gradient(x -> sum(only(Zygote.gradient(f, x))), T[2, 1, 3])[1] == T[2, 0, 2]
                 @test Zygote.gradient(x -> sum(only(Zygote.gradient(f, x))), T[2, 2, 3])[1] == T[1, 1, 2]
+                g(x) = sum(abs2, scatter!(op, zeros(T, 2), x, [1, 1, 2]))
+                @test Zygote.gradient(x -> sum(only(Zygote.gradient(g, x))), T[2, 1, 3])[1] == T[2, 0, 2]
             end
         end
 
