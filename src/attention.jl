@@ -658,7 +658,7 @@ function apply_attn_mask(logits, mask)
     ifelse.(mask, logits, neginf)
 end
 
-# Zygote does not infer the gradient of the broadcast.
+# Faster on the CPU than Zygote's gradient of the broadcast, which goes through dual numbers.
 function rrule(::typeof(apply_attn_mask), logits, mask::AbstractArray)
     function apply_attn_mask_pullback(Δ)
         Δ = unthunk(Δ)
