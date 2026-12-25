@@ -214,8 +214,8 @@ _scaled_dot_product_attention(q::AA4, k::AA4, v::AA4, bias; kws...) =
 # differentiated, where the fused one has no rule. The materialized implementation of
 # packed sequences goes on to `unsegmented_attention`, not back to
 # `_scaled_dot_product_attention`: inference gives up on the return type of a method that
-# it meets again while inferring it, and on Julia 1.10 the gradient of a backend's method
-# takes hours to infer.
+# it meets again while inferring it, and on Julia 1.10 inferring the gradient of cuDNN's
+# method doesn't finish.
 function generic_attention(q::AA4, k::AA4, v::AA4, bias;
             fdrop, mask, scale, is_causal, q_offset, q_lengths, kv_lengths, segments=nothing,
             window=nothing)
