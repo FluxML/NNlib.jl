@@ -167,7 +167,8 @@ function ChainRulesCore.rrule(cfg::RuleConfig{>:HasReverseMode}, ::typeof(cudnn_
         CUDA.unsafe_free!(stats)
         fallback = (q, k, v) -> NNlib.generic_attention(q, k, v, nothing;
                                                       fdrop=identity, mask=nothing, scale, kws...)
-        y, generic_pullback = rrule_via_ad(cfg, fallback, q, k, v)
+        # Rarely taken, and inferring it for every call takes hours on Julia 1.10.
+        y, generic_pullback = rrule_via_ad(cfg, Base.compilerbarrier(:type, fallback), q, k, v)
         function fallback_pullback(Δ)
             _, dq, dk, dv = generic_pullback(Δ)
             return NoTangent(), NoTangent(), dq, dk, dv, NoTangent(), NoTangent(), NoTangent()

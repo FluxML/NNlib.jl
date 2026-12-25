@@ -205,21 +205,20 @@ const sdpa = scaled_dot_product_attention
 # `is_causal=:bottom_right` and `window` included, before the materialized implementation
 # builds the causal, window and padding masks, the repeated key/value heads of
 # grouped-query attention and the attention weights, none of which a fused kernel needs.
-#
-# With no backend taking these arrays, packed sequences go on to `unsegmented_attention`,
-# not back here: inference gives up on the return type of a method that it meets again
-# while inferring it.
 _scaled_dot_product_attention(q::AA4, k::AA4, v::AA4, bias; kws...) =
-    generic_attention(q, k, v, bias; kws..., unsegmented=unsegmented_attention)
+    generic_attention(q, k, v, bias; kws...)
 
 # The implementation for every backend, which those with a kernel of their own fall back
 # to for the calls it does not take: the fused one where it applies, else the
 # materialized one. Under automatic differentiation the latter is also taken, and
 # differentiated, where the fused one has no rule. The materialized implementation of
-# packed sequences calls `unsegmented` without segments.
+# packed sequences goes on to `unsegmented_attention`, not back to
+# `_scaled_dot_product_attention`: inference gives up on the return type of a method that
+# it meets again while inferring it, and on Julia 1.10 the gradient of a backend's method
+# takes hours to infer.
 function generic_attention(q::AA4, k::AA4, v::AA4, bias;
             fdrop, mask, scale, is_causal, q_offset, q_lengths, kv_lengths, segments=nothing,
-            window=nothing, unsegmented=_scaled_dot_product_attention)
+            window=nothing)
     segments === nothing &&
         return unsegmented_attention(q, k, v, bias; fdrop, mask, scale, is_causal, q_offset,
                                      q_lengths, kv_lengths, window)
@@ -231,12 +230,11 @@ function generic_attention(q::AA4, k::AA4, v::AA4, bias;
                                segments, window)
     end
     return packed_attention(q, k, v; fdrop, scale, is_causal, window, q_offset, q_lengths, kv_lengths,
-                            segments, unsegmented)
+                            segments)
 end
 
 function unsegmented_attention(q::AA4, k::AA4, v::AA4, bias;
-            fdrop, mask, scale, is_causal, q_offset, q_lengths, kv_lengths, segments::Nothing=nothing,
-            window=nothing)
+            fdrop, mask, scale, is_causal, q_offset, q_lengths, kv_lengths, window=nothing)
     is_causal, q_offset = causal_offsets(q, k, is_causal, q_offset, q_lengths, kv_lengths)
     is_causal, q_offset, window = attention_band(is_causal, q_offset, window)
     fused_attention_applies(q, k, v, bias, fdrop, mask) && fused_attention_differentiable(q, bias) &&
@@ -811,14 +809,13 @@ attention_mask_band(mask, blocks) = attention_band_of(mask, blocks)
 # in the padded batch. Long segments among short ones pad to many times the positions they
 # have.
 function packed_attention(q::AA4, k::AA4, v::AA4; fdrop, scale, is_causal::Bool, window, q_offset,
-                          q_lengths, kv_lengths, segments::AttentionSegments,
-                          unsegmented=_scaled_dot_product_attention)
+                          q_lengths, kv_lengths, segments::AttentionSegments)
     padded_segments_cheaper(q, v, segments, window) &&
         return padded_segments_attention(q, k, v; fdrop, scale, is_causal, window, q_offset, q_lengths,
-                                         kv_lengths, segments, unsegmented)
+                                         kv_lengths, segments)
     mask, valid = packed_attention_mask(q, k, is_causal, window, q_offset, q_lengths, kv_lengths, segments)
-    x = unsegmented(q, k, v, nothing; fdrop, mask, scale, is_causal=false, window=nothing, q_offset=0,
-                    q_lengths=nothing, kv_lengths=nothing, segments=nothing)
+    x = unsegmented_attention(q, k, v, nothing; fdrop, mask, scale, is_causal=false, window=nothing,
+                              q_offset=0, q_lengths=nothing, kv_lengths=nothing)
     return x .* reshape(valid, 1, 1, :, 1)
 end
 
@@ -829,14 +826,13 @@ function padded_segments_cheaper(q::AA4, v::AA4, s::AttentionSegments, window)
 end
 
 function padded_segments_attention(q::AA4, k::AA4, v::AA4; fdrop, scale, is_causal, window, q_offset,
-                                   q_lengths, kv_lengths, segments::AttentionSegments,
-                                   unsegmented=_scaled_dot_product_attention)
+                                   q_lengths, kv_lengths, segments::AttentionSegments)
     (; maxlen_q, maxlen_kv) = segments
     qi = padded_segment_indices(segments.q_sizes, segments.q_ends, maxlen_q)
     ki = padded_segment_indices(segments.kv_sizes, segments.kv_ends, maxlen_kv)
-    x = unsegmented(gather_positions(q, qi), gather_positions(k, ki), gather_positions(v, ki), nothing;
-                    fdrop, mask=nothing, scale, is_causal, window, q_offset, q_lengths, kv_lengths,
-                    segments=nothing)
+    x = unsegmented_attention(gather_positions(q, qi), gather_positions(k, ki), gather_positions(v, ki),
+                              nothing; fdrop, mask=nothing, scale, is_causal, window, q_offset, q_lengths,
+                              kv_lengths)
     # [x] = [v_head_dim, nheads, maxlen_q, nsegments]
     id, pos = segment_positions(segments.q_sizes, segments.q_ends, size(q, 3))
     x = gather_positions(x, pos .+ maxlen_q .* (id .- 1) .+ 1)
