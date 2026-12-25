@@ -102,6 +102,19 @@ function mooncake_testsuite(Backend)
         end
     end
 
+    # https://github.com/FluxML/NNlib.jl/issues/942: the cotangent of a destination is split evenly
+    # between its old value and the sources tied with it, as by ChainRules (and so Zygote).
+    @testset "scatter! of max with ties" begin
+        w = device(T[3, 5, 7])
+        f(d, s) = sum(w .* NNlib.scatter!(max, copy(d), s, [1, 1, 3, 3]))
+        dst, src = device(T[2, 0, 1]), device(T[2, 2, 1, 1])
+        cache = Mooncake.prepare_gradient_cache(f, dst, src)
+        _, (_, ∂dst, ∂src) = Mooncake.value_and_gradient!!(cache, f, dst, src)
+        @test Array(∂dst) ≈ T[1, 5, 7/3]
+        @test Array(∂src) ≈ T[1, 1, 7/3, 7/3]
+        @test dst == device(T[2, 0, 1])
+    end
+
     @testset "affine normalization" begin
         rng = StableRNG(123)
         test_rule(rng, NNlib._affine_normalize,
@@ -239,6 +252,15 @@ function mooncake_testsuite(Backend)
             # `scatter_empty`; nothing gathers them, so they take no part in the gradient, and the
             # slice keeps their `-Inf`s out of the sum.
             (false, :none, false, x -> sum(scatter(max, x, [1, 1, 2]; dstsize=(4,))[1:2]), _ones(3)),
+            # `scatter!(max/min, ...)`: the old `dst` takes part in a tie, like `init` (#942). Finite
+            # differences split a tie of two values evenly, as the rule does, but not one of three.
+            (false, :none, true, scatter!, max, _ones(2), _ones(2), [1, 2]),
+            (false, :none, true, scatter!, min, _ones(2), _ones(2), [1, 2]),
+            (false, :none, true, scatter!, max, device(zeros(T, 2)), _ones(4), [1, 1, 2, 2]),
+            (false, :none, true, scatter!, max, device(fill(T(2), 2)), _ones(2), [1, 2]),
+            (false, :none, true, scatter!, max, _ones(2, 2), _ones(2, 2), [1, 2]),
+            (false, :none, true, scatter!, max, _rand(rng, 3), _rand(rng, 4), [1, 2, 3, 3]),
+            (false, :none, true, Core.kwcall, (checkbounds=false,), scatter!, max, _ones(2), _ones(2), [1, 2]),
 
             # gather
             (false, :none, true, gather, _rand(rng, 2, 4), [1, 3, 1]),
