@@ -9,6 +9,7 @@ KernelAbstractions = "0.9.42, 0.10"
 ParallelTestRunner = "2"
 ReverseDiff = "1.17.0"
 StableRNGs = "1.0.4"
+Zygote = "0.7.25"
 
 # NOTE: keep `[deps]` as the LAST section. The Buildkite GPU jobs append the
 # backend packages (e.g. `CUDA = "..."`) to the end of this file with `echo >>`,

@@ -83,13 +83,8 @@ ACTIVATION_FUNCTIONS =
         g2 = ForwardDiff.gradient(x) do x
             sum(abs2, Zygote.gradient(x -> sum(abs2, bias_act!(relu, copy(x), b)), x)[1])
         end
-        @test_skip gx ≈ Zygote.gradient(x) do x  # Here global variable b causes an error
-            sum(abs2,Zygote. gradient(x -> sum(abs2, bias_act!(relu, copy(x), b)), x)[1])
-        end
-        # Can't differentiate foreigncall expression $(Expr(:foreigncall, :(:jl_eqtable_get), Any, svec(Any, Any, Any), 0, :(:ccall), %5, %3, %4)).
-        # [5] (::typeof(∂(accum_global)))(Δ::Nothing)
-        @test g2 ≈ Zygote.gradient(x, b) do x, b
-            sum(abs2, Zygote.gradient((x, b) -> sum(abs2, bias_act!(relu, copy(x), b)), x, b)[1])
+        @test g2 ≈ Zygote.gradient(x) do x
+            sum(abs2, Zygote.gradient(x -> sum(abs2, bias_act!(relu, copy(x), b)), x)[1])
         end[1]
 
        g3 = ForwardDiff.gradient(x) do x

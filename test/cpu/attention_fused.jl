@@ -137,13 +137,10 @@ end
     q, k, v = ntuple(_ -> randn(Float32, 8, 2, 5, 2), 3)
     mask = rand(Bool, 8, 2)
     @test gradient(x -> masked_loss(x, mask), q)[1] == 2 .* q .* mask
-    # earlier versions do not infer the gradient of a loss that branches (FluxML/Zygote.jl#1820)
-    if pkgversion(Zygote) >= v"0.7.24"
-        T = typeof(q)
-        @test (@inferred gradient(loss, q, k, v)) isa Tuple{T,T,T}
-        @test (@inferred gradient(causal_loss, q, k, v)) isa Tuple{T,T,T}
-        @test (@inferred gradient(masked_loss, q, mask)) isa Tuple{T,Nothing}
-    end
+    T = typeof(q)
+    @test (@inferred gradient(loss, q, k, v)) isa Tuple{T,T,T}
+    @test (@inferred gradient(causal_loss, q, k, v)) isa Tuple{T,T,T}
+    @test (@inferred gradient(masked_loss, q, mask)) isa Tuple{T,Nothing}
 end
 
 @testset "fused gradient" begin
