@@ -250,6 +250,23 @@ end
     end
 end
 
+# https://github.com/FluxML/NNlib.jl/issues/958
+@testset "logcosh of complex input is on the principal branch" begin
+    for T in (Float32, Float64)
+        # where `log(cosh(z))` does not overflow, the logarithms themselves agree,
+        # not only their exponentials
+        zs = Complex{T}[2π * im, -2π * im, 4π * im, 0.3 + 2π * im, -0.3 + 7im,
+                        1 + 9.5im, -2 - 20im, 0.01 - 13im, 3 + 100im]
+        @test logcosh.(zs) ≈ log.(cosh.(zs))
+        @test all(y -> abs(imag(y)) <= π, logcosh.(zs))
+        @test logcosh(Complex{T}(0, 2π)) == 0
+        # and the overflow-safe values keep their imaginary part in [-π, π]
+        @test logcosh(Complex{T}(1000, 2π)) ≈ Complex{T}(1000 - log(2), 0) atol = 1e-3
+        @test logcosh(Complex{T}(-1000, 3)) ≈ Complex{T}(1000 - log(2), -3)
+        @test logcosh(Complex{T}(1000, 7)) ≈ Complex{T}(1000 - log(2), 7 - 2π)
+    end
+end
+
 @testset "hardsigmoid" begin
     @test hardsigmoid(0.3) == max(0,min(1,(0.3+3)/6))
     @test hardsigmoid(-0.3) == max(0,min(1,(-0.3+3)/6))
