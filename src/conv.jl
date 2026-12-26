@@ -112,10 +112,15 @@ end
 # allocation.  :P
 for op in (:conv, :∇conv_data, :∇conv_filter)
     @eval function $op(a::AbstractArray{<:Any,N}, b::AbstractArray{<:Any,N},
-                       cdims::ConvDims; kwargs...) where {N}
-        return _bilinear($(Symbol(:_, op)), a, b, cdims; kwargs...)
+                       cdims::ConvDims; alpha=nothing, kwargs...) where {N}
+        return _conv_alpha($(Symbol(:_, op)), a, b, cdims, alpha, kwargs)
     end
 end
+
+# `alpha` is a positional argument here because an `rrule` cannot return a gradient for a
+# keyword. If it is `nothing`, each backend uses its own default.
+_conv_alpha(f::F, a, b, cdims, ::Nothing, kwargs) where {F} = _bilinear(f, a, b, cdims; kwargs...)
+_conv_alpha(f::F, a, b, cdims, alpha, kwargs) where {F} = _bilinear(f, a, b, cdims; alpha, kwargs...)
 
 for backend in (Symbol(), :_direct, :_im2col)
     prefix = backend === Symbol() ? "_" : ""
@@ -504,7 +509,11 @@ end
 @inline _grouped_weight(w::AbstractArray{T,N}) where {T,N} =
     reshape(w, ntuple(i -> size(w, i), N - 2)..., 1, size(w, N - 1) * size(w, N))
 
-function depthwiseconv(x, w, cdims::DepthwiseConvDims; kwargs...)
+function depthwiseconv(x, w, cdims::DepthwiseConvDims; alpha=nothing, kwargs...)
+    return _conv_alpha(_depthwiseconv, x, w, cdims, alpha, kwargs)
+end
+
+function _depthwiseconv(x, w, cdims::DepthwiseConvDims; kwargs...)
     return conv(x, _grouped_weight(w), DenseConvDims(cdims); kwargs...)
 end
 
@@ -513,7 +522,11 @@ function depthwiseconv!(y, x, w, cdims::DepthwiseConvDims; kwargs...)
     return y
 end
 
-function ∇depthwiseconv_data(dy, w, cdims::DepthwiseConvDims; kwargs...)
+function ∇depthwiseconv_data(dy, w, cdims::DepthwiseConvDims; alpha=nothing, kwargs...)
+    return _conv_alpha(_∇depthwiseconv_data, dy, w, cdims, alpha, kwargs)
+end
+
+function _∇depthwiseconv_data(dy, w, cdims::DepthwiseConvDims; kwargs...)
     return ∇conv_data(dy, _grouped_weight(w), DenseConvDims(cdims); kwargs...)
 end
 
@@ -539,46 +552,80 @@ end
 
 colmajor(x) = (is_strided(x) && Base.stride(x, 1) == 1) ? x : collect(x)
 
+# `alpha` scales the output, so its conjugate scales the cotangent `Δ`, for both gradients. The
+# conversion keeps `Δ` in the element type of the output, as the kernels need equal types.
+_scale_cotangent(Δ, ::Nothing, ::Type) = Δ
+_scale_cotangent(Δ, alpha, ::Type{T}) where {T} = convert(T, conj(alpha)) .* Δ
+
+# `dot` sums half precision in its own type, and stalls on a large array.
+_acc_dot(x, y) = dot(x, y)
+_acc_dot(x::AbstractArray{<:HalfFloat}, y) = sum(_acc.(x) .* y)
+
 for conv in [:conv, :depthwiseconv]
     local ∇conv_data, ∇conv_filter = Symbol.(:∇, conv, [:_data, :_filter])
     conv_pullback, ∇conv_data_pullback = Symbol.([conv, ∇conv_data], :_pullback)
 
-    @eval function rrule(::typeof($conv), x, w, cdims; kw...)
+    @eval function rrule(::typeof($conv), x, w, cdims; alpha=nothing, kw...)
+        y = $conv(x, w, cdims; alpha, kw...)
+        T = eltype(y)
         function $conv_pullback(Δraw)
-            Δ = colmajor(unthunk(Δraw))
+            Δ = _scale_cotangent(colmajor(unthunk(Δraw)), alpha, T)
             return (
                 NoTangent(),
-                @thunk($∇conv_data(Δ, w, cdims, kw...)),
-                @thunk($∇conv_filter(x, Δ, cdims, kw...)),
+                @thunk($∇conv_data(Δ, w, cdims; kw...)),
+                @thunk($∇conv_filter(x, Δ, cdims; kw...)),
                 NoTangent(),
             )
         end
-        return $conv(x, w, cdims; kw...), $conv_pullback
+        return y, $conv_pullback
     end
 
-    @eval function rrule(::typeof($∇conv_data), x, w, cdims; kw...)
+    @eval function rrule(::typeof($∇conv_data), x, w, cdims; alpha=nothing, kw...)
+        y = $∇conv_data(x, w, cdims; alpha, kw...)
+        T = eltype(y)
         function $∇conv_data_pullback(Δraw)
-            Δ = colmajor(unthunk(Δraw))
+            Δ = _scale_cotangent(colmajor(unthunk(Δraw)), alpha, T)
             return (
                 NoTangent(),
-                @thunk($conv(Δ, w, cdims, kw...)),
-                @thunk($∇conv_filter(Δ, x, cdims, kw...)),
+                @thunk($conv(Δ, w, cdims; kw...)),
+                @thunk($∇conv_filter(Δ, x, cdims; kw...)),
                 NoTangent(),
             )
         end
-        return $∇conv_data(x, w, cdims; kw...), $∇conv_data_pullback
+        return y, $∇conv_data_pullback
     end
 end
 
-function rrule(::typeof(∇conv_filter), x, dy, cdims; kw...)
+function rrule(::typeof(∇conv_filter), x, dy, cdims; alpha=nothing, kw...)
+    y = ∇conv_filter(x, dy, cdims; alpha, kw...)
+    T = eltype(y)
     function ∇conv_filter_pullback(Δ)
-        Δ1 = colmajor(unthunk(Δ))
+        Δ1 = _scale_cotangent(colmajor(unthunk(Δ)), alpha, T)
         return (
             NoTangent(),
-            @thunk(∇conv_data(dy, Δ1, cdims, kw...)),
-            @thunk(conv(x, Δ1, cdims, kw...)),
+            @thunk(∇conv_data(dy, Δ1, cdims; kw...)),
+            @thunk(conv(x, Δ1, cdims; kw...)),
             NoTangent(),
         )
     end
-    return ∇conv_filter(x, dy, cdims; kw...), ∇conv_filter_pullback
+    return y, ∇conv_filter_pullback
+end
+
+# The rules above drop the gradient of `alpha`. An AD that can differentiate the body of these
+# functions, such as Zygote, skips them and reaches the rule for `_conv_alpha`, which returns it.
+for f in [:conv, :∇conv_data, :∇conv_filter, :depthwiseconv, :∇depthwiseconv_data]
+    @eval @opt_out rrule(::RuleConfig{>:HasReverseMode}, ::typeof($f), ::Any, ::Any, ::Any)
+
+    @eval function rrule(::typeof(_conv_alpha), ::typeof($(Symbol(:_, f))), a, b, cdims, alpha, kwargs)
+        y, back = rrule($f, a, b, cdims; alpha, kwargs...)
+        function _conv_alpha_pullback(Δraw)
+            Δ = unthunk(Δraw)
+            _, da, db, _ = back(Δ)
+            # Not computed from `y`, which the caller may have overwritten, as `bias_act!` does.
+            dalpha = alpha === nothing ? NoTangent() :
+                @thunk(ProjectTo(alpha)(_acc_dot($f(a, b, cdims; kwargs...), Δ)))
+            return (NoTangent(), NoTangent(), da, db, NoTangent(), dalpha, NoTangent())
+        end
+        return y, _conv_alpha_pullback
+    end
 end

@@ -966,7 +966,8 @@ function _gather_pullback!(src, idx, dy)
     end
     return nothing
 end
-# Views are taken by the rules in `NNlibMooncakeExt.jl`: `@from_rrule` cannot.
+# Views are taken by the rules in `NNlibMooncakeExt.jl`: `@from_rrule` cannot. So are the calls
+# with keywords, for the cotangent of `alpha`.
 for conv in [:conv, :depthwiseconv]
     local ∇conv_data, ∇conv_filter = Symbol.(:∇, conv, [:_data, :_filter])
 
@@ -975,14 +976,12 @@ for conv in [:conv, :depthwiseconv]
         Tuple{
             typeof($conv),SupportedArray{P,N},SupportedArray{P,M},ConvDims
         } where {P<:IEEEFloat,N,M},
-        true,
     )
     @eval @from_rrule(
         MinimalCtx,
         Tuple{
             typeof($∇conv_data),SupportedArray{P,N},SupportedArray{P,M},ConvDims
         } where {P<:IEEEFloat,N,M},
-        true,
     )
 end
 @from_rrule(
@@ -990,8 +989,12 @@ end
     Tuple{
         typeof(∇conv_filter),SupportedArray{P,N},SupportedArray{P,M},ConvDims
     } where {P<:IEEEFloat,N,M},
-    true,
 )
+for f in (:conv, :depthwiseconv, :∇conv_data, :∇depthwiseconv_data, :∇conv_filter)
+    @eval @is_primitive MinimalCtx ReverseMode Tuple{
+        typeof(Core.kwcall),NamedTuple,typeof(NNlib.$f),SupportedArray{P,N},SupportedArray{P,M},ConvDims
+    } where {P<:IEEEFloat,N,M}
+end
 for pool in [:maxpool, :meanpool]
     @eval @from_rrule(
         MinimalCtx,
