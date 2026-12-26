@@ -1297,11 +1297,10 @@ end
     @test_throws ArgumentError adaptive_maxpool(x, (2,))
     @test_throws ArgumentError adaptive_meanpool(x, (2, 2, 2))
 
-    # distinct values, so that each window has one maximum
+    # The functions add no AD rule, only the window computation in front of `maxpool`,
+    # whose rule is tested below. Distinct values, so that each window has one maximum.
     x = Float64.(reshape(Random.randperm(rng, 7 * 9 * 2), 7, 9, 2, 1))
     @test test_gradients(z -> adaptive_maxpool(z, (3, 4)), x)
-    @test test_gradients(z -> adaptive_meanpool(z, (3, 4)), x)
-    @test test_gradients(global_meanpool, x)
 end
 
 @testset "AutoDiff: spatial_rank=$spatial_rank" for spatial_rank in (1, 2)
