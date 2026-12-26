@@ -124,3 +124,14 @@ end
         end
     end
 end
+
+@testset "Reactant: mul_bias_act, $σ" for σ in (identity, gelu)
+    args = randn(rng, Float32, 4, 3), randn(rng, Float32, 3, 5), randn(rng, Float32, 4)
+    rargs = Reactant.to_rarray.(args)
+    f(W, x, b) = mul_bias_act(W, x, b, σ)
+    @test Array(@jit f(rargs...)) ≈ f(args...)
+
+    loss(W, x, b) = sum(abs2, f(W, x, b))
+    grad(W, x, b) = Enzyme.gradient(Enzyme.Reverse, Enzyme.Const(loss), W, x, b)
+    @test all(isapprox.(map(Array, @jit(grad(rargs...))), Zygote.gradient(loss, args...)))
+end

@@ -8,6 +8,7 @@ using Random, Statistics
 import LinearAlgebra
 using Adapt
 using Adapt: WrappedArray
+using ChainRulesCore: ChainRulesCore, HasReverseMode, NoTangent, RuleConfig, rrule, @thunk, unthunk
 
 import NNlib: ctc_loss, ctc_alpha, ∇ctc_loss
 
@@ -16,6 +17,9 @@ include("activations.jl")
 include("batchedadjtrans.jl")
 include("batchedmul.jl")
 include("groupedmul.jl")
+@static if isdefined(CUBLAS, :cublasLtMatmul)  # CUDA ≥ 5.4
+    include("mul_bias_act.jl")
+end
 include("ctc.jl")
 include("scatter.jl")
 include("utils.jl")
