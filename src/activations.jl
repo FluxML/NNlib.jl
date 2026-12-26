@@ -886,6 +886,8 @@ end
     logcosh(x)
 
 Return `log(cosh(x))` which is computed in a numerically stable way.
+For complex `x` this is the principal branch of the logarithm, as for `log(cosh(x))`:
+its imaginary part is in `[-π, π]`.
 
 ```julia-repl
 julia> lineplot(-5, 5, logcosh, height=7)
@@ -904,6 +906,13 @@ julia> lineplot(-5, 5, logcosh, height=7)
 """
 @inline logcosh(x) = (a = ifelse(real(x) < 0, -x, x); a + softplus(-2a) - oftf(x, log2))
 # `cosh` is even (on ℂ too): reflect into `real(x) >= 0` so `-Inf` and large negative `x` don't overflow.
+# For complex `x`, the imaginary part of that formula can differ from that of the principal
+# branch by a multiple of 2π, which is taken off.
+@inline function logcosh(x::Complex)
+    w = (a = ifelse(real(x) < 0, -x, x); a + softplus(-2a) - oftf(x, log2))
+    y = imag(w)
+    return complex(real(w), y - oftf(y, 2π) * round(y / oftf(y, 2π)))
+end
 
 const log2 = log(2)
 
