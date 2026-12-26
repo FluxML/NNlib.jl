@@ -859,6 +859,94 @@ for Src in (:(SupportedArray{<:IEEEFloat,N}), :(HalfArray{N}))
     end
 end
 
+# `scatter!` of `max`/`min` splits the cotangent between tied values as `scatter` does, the old
+# value of `dst` taking part in the tie like `init`. Without a rule Mooncake would trace the loop,
+# which gives everything to the last value written. `dst` is overwritten and returned, so the
+# pullback replaces its fdata, which holds the cotangent of the result, by that of the old `dst`,
+# and restores the old values.
+const ScatterArray{P} = Union{Array{P},AbstractGPUArray{P}}
+for (Arr, F) in ((ScatterArray, IEEEFloat), (Array, MaybeBFloat16))
+    @eval begin
+        @is_primitive MinimalCtx ReverseMode Tuple{
+            typeof(NNlib.scatter!),ExtremumScatterOp,$Arr{P},$Arr{P},SupportedArray{<:Union{Integer,Tuple}}
+        } where {P<:$F}
+        @is_primitive MinimalCtx ReverseMode Tuple{
+            typeof(Core.kwcall),
+            NamedTuple,
+            typeof(NNlib.scatter!),
+            ExtremumScatterOp,
+            $Arr{P},
+            $Arr{P},
+            SupportedArray{<:Union{Integer,Tuple}},
+        } where {P<:$F}
+    end
+end
+
+# The shares of the cotangent `dy` of `y = scatter!(op, copy(old), src, idx)` of `old` and of
+# `src`, as those of `init` and `src` in `_scatter_extremum_grads!`: masked first and divided by
+# the count of tied values afterwards, so that a `NaN` destination, which nothing ties, gives a
+# `NaN` gradient there too.
+function _scatter!_extremum_grads(dy, old, y, src, idx)
+    P = eltype(y)
+    tied = src .== NNlib.gather(y, idx; checkbounds=false)
+    old_tie = old .== y
+    counts = NNlib.scatter!(+, Int.(old_tie), tied, idx; checkbounds=false)
+    A = typeof(NNlib._acc(zero(P)))
+    total = A.(counts)
+    ∂src = P.(tied .* A.(NNlib.gather(dy, idx; checkbounds=false)) ./ NNlib.gather(total, idx; checkbounds=false))
+    ∂old = P.(old_tie .* A.(dy) ./ total)
+    return ∂old, ∂src
+end
+
+function _scatter!_extremum_rrule!!(op, dst, src, idx, kw)
+    pdst, ddst = primal(dst), tangent(dst)
+    psrc, dsrc = primal(src), tangent(src)
+    pidx = primal(idx)
+    old_pdst = copy(pdst)
+    old_psrc = Base.mightalias(pdst, psrc) ? copy(psrc) : psrc  # `psrc` is overwritten along with `pdst`
+    NNlib.scatter!(op, pdst, psrc, pidx; kw...)
+    function scatter!_extremum_pb!!(::NoRData)
+        ∂dst, ∂src = _scatter!_extremum_grads(ddst, old_pdst, pdst, old_psrc, pidx)
+        ddst .= ∂dst
+        dsrc .+= ∂src
+        copyto!(pdst, old_pdst)
+        return nothing
+    end
+    return dst, scatter!_extremum_pb!!
+end
+
+function Mooncake.rrule!!(
+    ::CoDual{typeof(NNlib.scatter!)},
+    op::CoDual{<:ExtremumScatterOp},
+    dst::CoDual{<:ScatterArray{P}},
+    src::CoDual{<:ScatterArray{P}},
+    idx::CoDual{<:SupportedArray{<:Union{Integer,Tuple}}},
+) where {P<:RuleFloat}
+    res, pb = _scatter!_extremum_rrule!!(primal(op), dst, src, idx, (;))
+    function scatter!_extremum_pb!!(dy::NoRData)
+        pb(dy)
+        return NoRData(), NoRData(), NoRData(), NoRData(), NoRData()
+    end
+    return res, scatter!_extremum_pb!!
+end
+
+function Mooncake.rrule!!(
+    ::CoDual{typeof(Core.kwcall)},
+    kw::CoDual{<:NamedTuple},
+    ::CoDual{typeof(NNlib.scatter!)},
+    op::CoDual{<:ExtremumScatterOp},
+    dst::CoDual{<:ScatterArray{P}},
+    src::CoDual{<:ScatterArray{P}},
+    idx::CoDual{<:SupportedArray{<:Union{Integer,Tuple}}},
+) where {P<:RuleFloat}
+    res, pb = _scatter!_extremum_rrule!!(primal(op), dst, src, idx, primal(kw))
+    function scatter!_extremum_kw_pb!!(dy::NoRData)
+        pb(dy)
+        return NoRData(), Mooncake.zero_rdata(primal(kw)), NoRData(), NoRData(), NoRData(), NoRData(), NoRData()
+    end
+    return res, scatter!_extremum_kw_pb!!
+end
+
 # ChainRules defines an `rrule` only for the in-place `gather!`, not `gather`, so without
 # this AD would trace `gather`'s scalar per-index loop (see
 # https://github.com/chalk-lab/Mooncake.jl/issues/1234). The pullback is `∇gather_src`
