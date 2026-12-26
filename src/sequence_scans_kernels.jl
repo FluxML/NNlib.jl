@@ -1536,8 +1536,9 @@ end
         @inline
         j < K ? (state === nothing ? zero(S) : S(state[c, j, b])) : S(x[c, 1, b])
     end
-    yc = sum(ntuple(j -> Y(w[j, c]) * Y(xs[j]), Val(K)))
-    y[c, 1, b] = bias === nothing ? yc : yc + Y(bias[c])
+    A = typeof(_acc(zero(Y)))
+    yc = sum(ntuple(j -> A(w[j, c]) * A(xs[j]), Val(K)))
+    y[c, 1, b] = bias === nothing ? yc : yc + A(bias[c])
     shift = !step_masked(len, b)
     ntuple(Val(K - 1)) do j
         @inline
