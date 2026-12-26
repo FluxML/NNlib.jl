@@ -89,7 +89,8 @@ function causal_conv1d_testsuite(Backend)
         n = 3000
         _, dw, dbias = pullback(ones(H, 1, n, 1), ones(H, 4, 1), H[0])(device(ones(H, 1, n, 1)))
         @test cpu(dw) == H.(reshape(n-3:n, 4, 1))
-        @test cpu(dbias) == H[n]
+        # Zygote can return the bias cotangent in the accumulation type.
+        @test only(cpu(dbias)) == eltype(dbias)(n)
     end
 
     @testset "gradients" begin
