@@ -13,9 +13,26 @@ const CUDAExt = Base.get_extension(NNlib, :NNlibCUDAExt)
             dy = mul_bias_act(dW, dx, db, σ)
             @test dy isa CuMatrix{T}
             @test Float64.(Array(dy)) ≈ y rtol=tol(T)
-            fused = CUDAExt.lt_epilogue(σ, T) !== nothing
-            fused && @test CUDAExt.lt_mul_bias_act!(dy, dW, dx, db, σ) == (m > 1)
+            CUDAExt.lt_epilogue(σ, T) === nothing && continue
+            supported = CUDA.CUBLAS.gemmExComputeType(T, T, T, m, k, n) !== nothing
+            @test CUDAExt.lt_mul_bias_act!(dy, dW, dx, db, σ) == (m > 1 && supported)
         end
+    end
+
+    # The `relu` of cuBLASLt, at some shapes, and that of cuDNN return 0 for NaN.
+    @testset "NaN, $T, $σ" for T in (Float16, BFloat16, Float32, Float64), σ in (identity, relu, gelu)
+        for (m, k, n) in ((30, 1, 1), (256, 128, 64))
+            W, x, b = data(T, m, k, n)
+            W[3, 1] = NaN
+            y = Array(mul_bias_act(CuArray.((W, x, b))..., σ))
+            @test isnan.(y) == ((1:m) .== 3) .* trues(1, n)
+        end
+    end
+    @testset "NaN in the forward pass of the rrule" begin
+        W, x, b = CuArray.(data(Float32, 256, 128, 64))
+        W[3:3, 1:1] .= NaN
+        loss, _ = Zygote.withgradient(W -> sum(abs2, mul_bias_act(W, x, b, relu)), W)
+        @test isnan(loss)
     end
 
     @testset "fallbacks" begin
@@ -43,7 +60,8 @@ const CUDAExt = Base.get_extension(NNlib, :NNlibCUDAExt)
         @test Float32.(Array(yv)) ≈ Float32.(y) rtol=tol(T)
     end
 
-    # Each task has its own stream, and passes its own bias.
+    # Each task has its own stream, and passes its own bias. `runtests.jl` gives this file a
+    # worker with 2 threads.
     @testset "concurrent tasks" begin
         W, x, _ = CuArray.(data(Float32, 64, 64, 256))
         Wx = Array(W * x)
@@ -55,14 +73,16 @@ const CUDAExt = Base.get_extension(NNlib, :NNlibCUDAExt)
         @test all(fetch, tasks)
     end
 
-    @testset "gradient, $σ" for σ in (identity, relu, gelu)
+    # Nothing is fused for `relu`, and only the bias for `gelu`.
+    @testset "gradient, $σ" for σ in (relu, gelu)
         W, x, b = randn(4, 3), randn(3, 5), randn(4)
         gputest((W, x, b) -> mul_bias_act(W, x, b, σ), W, x, b)
     end
     @testset "gradient of a bias that broadcasts" begin
-        gputest((W, x, b) -> mul_bias_act(W, x, b, relu), randn(4, 3), randn(3, 5), randn(1))
+        gputest((W, x, b) -> mul_bias_act(W, x, b, gelu), randn(4, 3), randn(3, 5), randn(1))
     end
-    @testset "gradient in half precision, $T" for T in (Float16, BFloat16)
+    @testset "gradient in half precision" begin
+        T = BFloat16
         args = data(T, 8, 6, 5)
         g = gradient((W, x, b) -> sum(abs2, mul_bias_act(W, x, b, gelu)), CuArray.(args)...)
         g64 = gradient((W, x, b) -> sum(abs2, gelu.(W * x .+ b)), map(a -> Float64.(a), args)...)

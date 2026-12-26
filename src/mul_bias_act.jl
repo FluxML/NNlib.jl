@@ -6,9 +6,10 @@ or `b = false` for no bias. This is the forward pass of a `Dense` layer.
 
 It is equivalent to `bias_act!(σ, W * x, b)`, and like [`bias_act!`](@ref) it replaces
 `sigmoid` & `tanh` with `sigmoid_fast` & `tanh_fast`. On CUDA, cuBLASLt adds the bias while it
-writes the product, and applies `relu` too, and `gelu` in half precision, which saves a pass
-over the output. This also saves a rounding: for `Float16` and `BFloat16` the result can differ
-from that of the separate steps by about the precision of the type.
+writes the product, and in half precision applies `gelu` too, which saves a pass over the
+output. This also saves a rounding: for `Float16` and `BFloat16` the result can differ from
+that of the separate steps by about the precision of the type. The exception is `relu`, for
+which nothing is fused, as cuBLASLt's version returns 0 for `NaN`.
 
 See also [`mul_bias_act!`](@ref).
 

@@ -17,9 +17,7 @@ include("activations.jl")
 include("batchedadjtrans.jl")
 include("batchedmul.jl")
 include("groupedmul.jl")
-@static if isdefined(CUBLAS, :cublasLtMatmul)  # CUDA ≥ 5.4
-    include("mul_bias_act.jl")
-end
+include("mul_bias_act.jl")
 include("ctc.jl")
 include("scatter.jl")
 include("utils.jl")

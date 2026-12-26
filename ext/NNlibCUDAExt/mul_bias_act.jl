@@ -1,5 +1,5 @@
-# The epilogue of a cuBLASLt product adds the bias, and applies some activations, as the
-# product is written.
+# The epilogue of a cuBLASLt product adds the bias, and can apply `gelu`, as the product is
+# written.
 
 const LtFloat = Union{Float16,BFloat16,Float32,Float64}
 
@@ -7,9 +7,13 @@ const LtFloat = Union{Float16,BFloat16,Float32,Float64}
 # with an error of 4e-6 in Float32 and 3e-10 in Float64: it is used in half precision only.
 lt_epilogue(σ, ::Type) = nothing
 lt_epilogue(::typeof(identity), ::Type) = CUBLAS.CUBLASLT_EPILOGUE_BIAS
-lt_epilogue(::typeof(relu), ::Type) = CUBLAS.CUBLASLT_EPILOGUE_RELU_BIAS
 lt_epilogue(::typeof(NNlib.gelu_tanh), ::Type{<:Union{Float16,BFloat16}}) =
     CUBLAS.CUBLASLT_EPILOGUE_GELU_BIAS
+
+# cuBLASLt's RELU returns 0 for NaN, and so does cuDNN's, which `relu.(y)` calls when cuDNN is
+# loaded. `relu.(y .+ b)` keeps NaN, so nothing is fused for `relu`.
+lt_fuses(σ) = true
+lt_fuses(::typeof(relu)) = false
 
 lt_scale_type(::Type{T}) where {T} = T
 lt_scale_type(::Type{BFloat16}) = Float32
@@ -18,13 +22,9 @@ lt_scale_type(::Type{BFloat16}) = Float32
 # dimension and a small output are up to 18× slower.
 const LT_MAX_WORKSPACE = UInt64(32 * 2^20)
 
-function lt_create(create, ::Type{P}, args...) where {P}
-    ref = Ref{P}()
-    create(ref, args...)
-    return ref[]
-end
+lt_set!(set, object, attribute, value) = set(object[], attribute, Ref(value), sizeof(value))
 
-lt_set!(set, object, attribute, value) = set(object, attribute, Ref(value), sizeof(value))
+lt_destroy(destroy, object) = object[] == C_NULL || destroy(object[])
 
 lt_alignment(A) = UInt32(1) << min(8, trailing_zeros(UInt(pointer(A))))
 
@@ -41,12 +41,16 @@ function lt_mul_bias_act!(y::DenseCuMatrix{T}, W::DenseCuMatrix{T}, x::DenseCuMa
     compute_type === nothing && return false
     S = lt_scale_type(T)
 
-    desc = lt_create(CUBLAS.cublasLtMatmulDescCreate, CUBLAS.cublasLtMatmulDesc_t, compute_type, S)
-    layoutW, layoutx, layouty = map(((m, k), (k, n), (m, n))) do (rows, cols)
-        lt_create(CUBLAS.cublasLtMatrixLayoutCreate, CUBLAS.cublasLtMatrixLayout_t, T, rows, cols, rows)
-    end
-    pref = lt_create(CUBLAS.cublasLtMatmulPreferenceCreate, CUBLAS.cublasLtMatmulPreference_t)
+    desc = Ref{CUBLAS.cublasLtMatmulDesc_t}(C_NULL)
+    layoutW, layoutx, layouty = ntuple(_ -> Ref{CUBLAS.cublasLtMatrixLayout_t}(C_NULL), 3)
+    pref = Ref{CUBLAS.cublasLtMatmulPreference_t}(C_NULL)
     try
+        CUBLAS.cublasLtMatmulDescCreate(desc, compute_type, S)
+        CUBLAS.cublasLtMatrixLayoutCreate(layoutW, T, m, k, m)
+        CUBLAS.cublasLtMatrixLayoutCreate(layoutx, T, k, n, k)
+        CUBLAS.cublasLtMatrixLayoutCreate(layouty, T, m, n, m)
+        CUBLAS.cublasLtMatmulPreferenceCreate(pref)
+
         set_desc!(args...) = lt_set!(CUBLAS.cublasLtMatmulDescSetAttribute, desc, args...)
         set_desc!(CUBLAS.CUBLASLT_MATMUL_DESC_EPILOGUE, lt_epilogue(σ, T))
         set_desc!(CUBLAS.CUBLASLT_MATMUL_DESC_BIAS_POINTER, pointer(b))
@@ -69,20 +73,20 @@ function lt_mul_bias_act!(y::DenseCuMatrix{T}, W::DenseCuMatrix{T}, x::DenseCuMa
                                  Base.unsafe_convert(CUBLAS.cublasHandle_t, cublas_handle))
             result = Ref{CUBLAS.cublasLtMatmulHeuristicResult_t}()
             count = Ref{Cint}(0)
-            status = CUBLAS.unchecked_cublasLtMatmulAlgoGetHeuristic(handle, desc,
-                layoutW, layoutx, layouty, layouty, pref, 1, result, count)
+            status = CUBLAS.unchecked_cublasLtMatmulAlgoGetHeuristic(handle, desc[],
+                layoutW[], layoutx[], layouty[], layouty[], pref[], 1, result, count)
             status == CUBLAS.CUBLAS_STATUS_SUCCESS && count[] > 0 || return false
 
             workspace = CuVector{UInt8}(undef, result[].workspaceSize)
-            CUBLAS.cublasLtMatmul(handle, desc, Ref(one(S)), W, layoutW, x, layoutx,
-                Ref(zero(S)), y, layouty, y, layouty, Ref(result[].algo),
+            CUBLAS.cublasLtMatmul(handle, desc[], Ref(one(S)), W, layoutW[], x, layoutx[],
+                Ref(zero(S)), y, layouty[], y, layouty[], Ref(result[].algo),
                 workspace, sizeof(workspace), CUDA.stream())
             CUDA.unsafe_free!(workspace)
         end
     finally
-        CUBLAS.cublasLtMatmulPreferenceDestroy(pref)
-        foreach(CUBLAS.cublasLtMatrixLayoutDestroy, (layoutW, layoutx, layouty))
-        CUBLAS.cublasLtMatmulDescDestroy(desc)
+        lt_destroy(CUBLAS.cublasLtMatmulPreferenceDestroy, pref)
+        foreach(l -> lt_destroy(CUBLAS.cublasLtMatrixLayoutDestroy, l), (layoutW, layoutx, layouty))
+        lt_destroy(CUBLAS.cublasLtMatmulDescDestroy, desc)
     end
     return true
 end
@@ -90,7 +94,7 @@ end
 function NNlib.mul_bias_act!(y::DenseCuMatrix{T}, W::DenseCuMatrix{T}, x::DenseCuMatrix{T},
                              b::DenseCuVector{T}, σ=identity) where {T<:LtFloat}
     # Enzyme and Mooncake differentiate this code, and can't see through the library call.
-    if !NNlib.within_gradient(W)
+    if lt_fuses(σ) && !NNlib.within_gradient(W)
         if lt_epilogue(σ, T) === nothing
             lt_mul_bias_act!(y, W, x, b, identity) && return bias_act!(σ, y, false)
         else
@@ -106,23 +110,17 @@ function NNlib.mul_bias_act(W::DenseCuMatrix{T}, x::DenseCuMatrix{T}, b::DenseCu
     return mul_bias_act!(similar(x, size(W, 1), size(x, 2)), W, x, b, σ)
 end
 
-# The output and the pullback to `W * x .+ b`. Of the fused activations, only `relu` has a
-# derivative given by its output.
-function mul_bias_act_forward(cfg, W, x, b, σ::typeof(relu))
-    y = mul_bias_act(W, x, b, σ)
-    return y, Δ -> NNlib.only_derivative.(y, σ, NNlib.NotaNumber()) .* unthunk(Δ)
-end
-function mul_bias_act_forward(cfg, W, x, b, σ)
-    y, back = rrule(cfg, bias_act!, σ, mul_bias_act(W, x, b, identity), false)
-    return y, Δ -> unthunk(back(Δ)[3])
-end
-
+# Only the bias is fused here, as the derivative of `gelu` needs its input.
 function ChainRulesCore.rrule(cfg::RuleConfig{>:HasReverseMode}, ::typeof(mul_bias_act),
                               W::DenseCuMatrix{T}, x::DenseCuMatrix{T}, b::DenseCuVector{T},
                               σ) where {T<:LtFloat}
-    y, back = mul_bias_act_forward(cfg, W, x, b, σ)
+    y, back = if lt_fuses(σ)
+        rrule(cfg, bias_act!, σ, mul_bias_act(W, x, b, identity), false)
+    else
+        rrule(cfg, bias_act!, σ, W * x, b)
+    end
     function mul_bias_act_pullback(Δ)
-        dz = back(Δ)
+        dz = unthunk(back(Δ)[3])
         return NoTangent(), @thunk(dz * x'), @thunk(W' * dz), NNlib._unbroadcast(dz, b), NoTangent()
     end
     return y, mul_bias_act_pullback
