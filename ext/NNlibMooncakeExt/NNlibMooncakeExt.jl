@@ -24,6 +24,9 @@ const RuleFloat = Union{IEEEFloat,MaybeBFloat16}
 # and `prepare_pullback_cache` evaluate it once themselves, so they update them as well.
 @zero_adjoint MinimalCtx Tuple{typeof(NNlib._update_running_stats!),Vararg}
 
+# The attention's `softcap` is a constant, as under ChainRules (see `attention_softcap_constant`).
+@zero_adjoint MinimalCtx Tuple{typeof(NNlib.attention_softcap_constant),Type,Any}
+
 # Mooncake has no predicate to query, so `within_gradient` is replaced in the code it differentiates.
 Mooncake.@mooncake_overlay NNlib.within_gradient(x) = true
 

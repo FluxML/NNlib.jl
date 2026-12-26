@@ -47,7 +47,8 @@ weights too.
 - `softcap`: Either `nothing` or a positive number `c`, which caps the scaled logits `s`
           to `c * tanh(s / c)` before the `bias` and the masks are applied. This is the
           `attn_logit_softcapping` of Gemma 2 and the `softcap` of FlashAttention.
-          Default `nothing`.
+          Like the latter, the cap is a constant: no gradient is computed with respect
+          to `c`. Default `nothing`.
 - `is_causal`: If `true`, a causal mask is applied so that each query position can
           only attend to key positions up to and including its own. Equivalent to
           `mask = make_causal_mask(query; dims=3)` for equal query and key lengths, but
@@ -675,9 +676,15 @@ end
 apply_attn_softcap(logits, softcap::Nothing) = logits
 
 function apply_attn_softcap(logits, softcap)
-    c = eltype(logits)(softcap)
+    c = attention_softcap_constant(eltype(logits), softcap)
     return c .* tanh.(logits ./ c)
 end
+
+# The cap, as a constant to every AD backend, as in the fused implementation, whose rules
+# have no gradient with respect to it. The Enzyme and Mooncake extensions mark it too.
+attention_softcap_constant(::Type{T}, softcap) where {T} = T(softcap)
+
+@non_differentiable attention_softcap_constant(::Any...)
 
 apply_attn_bias(logits, bias::Nothing) = logits
 

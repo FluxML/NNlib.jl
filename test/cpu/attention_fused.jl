@@ -352,6 +352,9 @@ end
     @test ds ≈ gradient(s -> sum(w .* materialized_attention(q, k, v; scale=s, softcap=2f0)), 0.3f0)[1] rtol=1f-3
     qd, kd, vd, bd = randn(4, 2, 3, 2), randn(4, 2, 5, 2), randn(3, 2, 5, 2), randn(5, 3)
     @test test_gradients((x...) -> scaled_dot_product_attention(x...; softcap=1.5, is_causal=true), qd, kd, vd, bd)
+    # the cap is a constant, in both implementations
+    @test gradient(c -> sum(w .* scaled_dot_product_attention(q, k, v; softcap=c)), 2f0) == (nothing,)
+    @test gradient(c -> sum(w .* materialized_attention(q, k, v; softcap=c)), 2f0) == (nothing,)
 end
 
 if NNLIB_TEST_ENZYME
@@ -388,6 +391,12 @@ if NNLIB_TEST_ENZYME
     dx = zero(x)
     Enzyme.autodiff(Enzyme.Reverse, Const(x -> sum(w .* scaled_dot_product_attention(x, x, x; softcap=1.5))),
                     Active, Duplicated(x, dx))
+    @test dx ≈ gradient(x -> sum(w .* materialized_attention(x, x, x; softcap=1.5)), x)[1]
+    # and the cap is a constant there too
+    dx = zero(x)
+    dc = Enzyme.autodiff(Enzyme.Reverse, Const((x, c) -> sum(w .* scaled_dot_product_attention(x, x, x; softcap=c))),
+                         Active, Duplicated(x, dx), Active(1.5))[1][2]
+    @test iszero(dc)
     @test dx ≈ gradient(x -> sum(w .* materialized_attention(x, x, x; softcap=1.5)), x)[1]
 
     # Constant arguments next to active ones, as a cache of keys and values, in the fused

@@ -17,6 +17,8 @@ half(T, x) = T.(CuArray(x))    # round on the device (JuliaMath/BFloat16s.jl#107
     qd, kd, vd = half(T, q), half(T, k), half(T, v)
 
     @test sdpa_fused(qd, kd, vd)
+    # a soft cap keeps the call off cuDNN and NNlib's kernels
+    @test !sdpa_fused(qd, kd, vd; softcap=2f0)
     y = scaled_dot_product_attention(qd, kd, vd)
     @test y isa CuArray{T,4}
     @test Float32.(Array(y)) ≈ scaled_dot_product_attention(q, k, v) rtol=2f-2
@@ -146,7 +148,7 @@ half(T, x) = T.(CuArray(x))    # round on the device (JuliaMath/BFloat16s.jl#107
 
     @testset "gradient" begin
         loss(kws) = (q, k, v) -> sum(scaled_dot_product_attention(q, k, v; kws...))
-        for kws in ((;), (; scale=0.25f0))
+        for kws in ((;), (; scale=0.25f0), (; softcap=2f0), (; softcap=2f0, is_causal=true))
             refgrads = gradient(loss(kws), q, k, v)
             grads = gradient(loss(kws), qd, kd, vd)
             for (g, refg) in zip(grads, refgrads)
@@ -205,6 +207,11 @@ end
     gputest(last ∘ scaled_dot_product_attention_with_weights, q, k, v; rtol=1f-4, atol=1f-5)
 
     @test NNlib.is_fused_attention(CuArray(q), CuArray(k), CuArray(v))
+
+    # a soft cap keeps the call on the materialized implementation
+    @test !NNlib.is_fused_attention(CuArray(q), CuArray(k), CuArray(v); softcap=2f0)
+    gputest((q, k, v) -> scaled_dot_product_attention(q, k, v; softcap=2f0, is_causal=true), q, k, v;
+            rtol=1f-4, atol=1f-5)
 
     # lengths given on the CPU are moved to the device of the inputs; the gradients of
     # NNlib's kernel under these masks are checked in "fused gradient"
