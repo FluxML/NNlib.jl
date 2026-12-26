@@ -80,7 +80,7 @@ jobs:
       - uses: codecov/codecov-action@v7
         if: contains(fromJson('["1"]'), matrix.version) && matrix.os == 'ubuntu-latest'
         with:
-          file: lcov.info
+          files: lcov.info
 
   test-threaded:
     name: Julia 1 - ubuntu-latest - 2 threads
