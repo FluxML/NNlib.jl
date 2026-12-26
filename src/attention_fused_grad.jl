@@ -9,6 +9,10 @@
 #   dq[i] += scale * ds[j] * k[j]
 #   dk[j] += scale * ds[j] * q[i]
 #
+# With a `softcap` `c`, the logits are `c * tanh(t / c)` of `t = scale * ⟨q[i], k[j]⟩`, before
+# the bias, and `ds[j]` is multiplied by their derivative `1 - tanh(t / c)^2` before it goes
+# into `dq` and `dk`.
+#
 # The weights are recomputed tile by tile from the `lse` of each query, which the
 # forward pass saves, so that here too nothing of size `kv_len × q_len` is formed. The
 # result does not depend on how the work is scheduled: no update is atomic.
@@ -16,7 +20,8 @@
 # The gradients of `fused_attention` with respect to `q`, `k`, `v` and `scale`, for the
 # cotangent `dout` of its output `o`.
 function fused_attention_grad(dout, o, lse, q::AA4{T}, k::AA4{T}, v::AA4{T}, bias, mask, scale,
-                              is_causal::Bool, q_offset, q_lengths, kv_lengths, segments, window) where {T}
+                              is_causal::Bool, q_offset, q_lengths, kv_lengths, segments, window;
+                              softcap=nothing) where {T}
     A = attention_compute_type(T)
     any(isempty, (q, k, v)) &&
         return zero(q), zero(k), zero(v), scale === nothing ? NoTangent() : zero(A)
@@ -26,7 +31,8 @@ function fused_attention_grad(dout, o, lse, q::AA4{T}, k::AA4{T}, v::AA4{T}, bia
                                       attention_pad4(mask), attention_vec_offsets(q_offset),
                                       attention_vec(q_lengths), attention_vec(kv_lengths),
                                       attention_seqs(q, k, segments), s,
-                                      scale === nothing ? s : one(A), is_causal, window)
+                                      scale === nothing ? s : one(A), is_causal, window,
+                                      attention_softcap(A, softcap))
     dscale = NoTangent()
     if scale !== nothing
         dscale = mapreduce(attention_wide_prod, +, q, dq)
@@ -44,20 +50,20 @@ attention_cotangent(o::AbstractGPUArray, dout::AbstractGPUArray{<:Real,4}) = dou
 attention_cotangent(o, dout) = copyto!(similar(o), dout)
 
 function rrule(::typeof(fused_attention), q::AA4{T}, k::AA4{T}, v::AA4{T}, bias, mask, scale,
-               is_causal::Bool, q_offset, q_lengths, kv_lengths, segments, window) where {T}
+               is_causal::Bool, q_offset, q_lengths, kv_lengths, segments, window; softcap=nothing) where {T}
     bias === nothing || throw(ArgumentError(
         "The fused attention has no gradient with respect to a bias: differentiate the \
          materialized implementation, as `scaled_dot_product_attention` does."))
     lse = similar(q, attention_compute_type(T), size(q, 2), size(q, 3), size(q, 4))
     o = fused_attention(q, k, v, bias, mask, scale, is_causal, q_offset, q_lengths, kv_lengths, segments,
-                        window; lse)
+                        window; lse, softcap)
     nograds = ntuple(_ -> NoTangent(), 6)
     function fused_attention_pullback(Δ)
         Δ = unthunk(Δ)
         Δ isa AbstractZero && return (NoTangent(), Δ, Δ, Δ, NoTangent(), NoTangent(), Δ, nograds...)
         dq, dk, dv, dscale = fused_attention_grad(attention_cotangent(o, Δ), o, lse, q, k, v, bias,
                                                   mask, scale, is_causal, q_offset, q_lengths, kv_lengths,
-                                                  segments, window)
+                                                  segments, window; softcap)
         return (NoTangent(), dq, dk, dv, NoTangent(), NoTangent(), dscale, nograds...)
     end
     return o, fused_attention_pullback
@@ -65,12 +71,13 @@ end
 
 # Whether `fused_attention` can be called where this is: outside of automatic
 # differentiation, or under a backend with a rule for it, that is ChainRules, above, and
-# Enzyme, in its extension. The rules have no gradient with respect to a bias.
-fused_attention_differentiable(q, bias) =
-    !within_gradient(q) || (bias === nothing && _within_autodiff(Val(:Enzyme)))
+# Enzyme, in its extension. The rules have no gradient with respect to a bias, and that of
+# Enzyme is for calls without a `softcap`.
+fused_attention_differentiable(q, bias, softcap) =
+    !within_gradient(q) || (bias === nothing && softcap === nothing && _within_autodiff(Val(:Enzyme)))
 
-rrule(::typeof(fused_attention_differentiable), q, bias) =
-    bias === nothing, _ -> (NoTangent(), NoTangent(), NoTangent())
+rrule(::typeof(fused_attention_differentiable), q, bias, softcap) =
+    bias === nothing, _ -> (NoTangent(), NoTangent(), NoTangent(), NoTangent())
 
 
 #######################
@@ -92,7 +99,8 @@ rrule(::typeof(fused_attention_differentiable), q, bias) =
 # four are computed for, of which the query attends to those after the first `nskip` up
 # to the `nvalid`-th.
 function attention_grad_weights!(s::Vector{A}, g::Vector{A}, n, nskip, nvalid, bias, mask, j0, i, h, b,
-                                 lse::A, delta::A) where {A}
+                                 lse::A, delta::A, t::Vector{A}, softcap) where {A}
+    attention_softcap!(s, t, nvalid, softcap)
     attention_bias!(s, nvalid, bias, j0, i, h, b)
     attention_mask!(s, nvalid, mask, j0, i, h, b)
     @inbounds for j in (max(nvalid, 0) + 1):n
@@ -105,6 +113,27 @@ function attention_grad_weights!(s::Vector{A}, g::Vector{A}, n, nskip, nvalid, b
         p = _exp(s[j] - lse)
         s[j] = p * (g[j] - delta)
         g[j] = p
+    end
+    attention_softcap_grad!(s, t, nvalid, softcap)
+    return nothing
+end
+
+# The soft cap of the logits `s[1:n]`, keeping `tanh(s / softcap)` in `t`, and the
+# derivative it multiplies `ds` by.
+@inline attention_softcap!(s, t, n, softcap::Nothing) = nothing
+@inline function attention_softcap!(s::Vector{A}, t::Vector{A}, n, softcap::A) where {A}
+    @inbounds for j in 1:n
+        x = tanh(s[j] / softcap)
+        t[j] = x
+        s[j] = softcap * x
+    end
+    return nothing
+end
+
+@inline attention_softcap_grad!(ds, t, n, softcap::Nothing) = nothing
+@inline function attention_softcap_grad!(ds::Vector{A}, t::Vector{A}, n, softcap::A) where {A}
+    @inbounds @simd for j in 1:n
+        ds[j] *= one(A) - t[j] * t[j]
     end
     return nothing
 end
@@ -154,16 +183,16 @@ function attention_grad_workspace(::Type{A}, D::Int, Dv::Int, nq::Int) where {A}
     return (; kt = Matrix{A}(undef, nk, D), vt = Matrix{A}(undef, nk, Dv),
               buf = Matrix{A}(undef, max(D, Dv), nk),
               dkt = Matrix{A}(undef, nk, D), dvt = Matrix{A}(undef, nk, Dv),
-              s = vecs(), g = vecs(), qs = Matrix{A}(undef, D, 4), dos = Matrix{A}(undef, Dv, 4),
+              s = vecs(), g = vecs(), t = vecs(), qs = Matrix{A}(undef, D, 4), dos = Matrix{A}(undef, Dv, 4),
               # three slots more than the queries: an incomplete four is filled with idle ones
               dqacc = Matrix{A}(undef, D, nq + 3), delta = Vector{A}(undef, nq))
 end
 
 # The slot `c` of a four: the query `i` if it takes part in the gradient, else idle.
 function attention_grad_query!(s::Vector{A}, g::Vector{A}, qs, dos, c, n, nskip, nvalid, active::Bool,
-                               q, dout, bias, mask, j0, i, h, b, scale::A, lse, delta) where {A}
+                               q, dout, bias, mask, j0, i, h, b, scale::A, lse, delta, t, softcap) where {A}
     @inbounds if active
-        attention_grad_weights!(s, g, n, nskip, nvalid, bias, mask, j0, i, h, b, lse, delta)
+        attention_grad_weights!(s, g, n, nskip, nvalid, bias, mask, j0, i, h, b, lse, delta, t, softcap)
         for d in axes(qs, 1)
             qs[d, c] = A(q[d, h, i, b]) * scale
         end
@@ -188,8 +217,9 @@ end
 # The pair of the queries `i0:i1` and the keys `ja:jb`, in the head `h` of the batch
 # element `b`, with `qlen`, `kvlen`, `off` and `window` as in `attention_item!`.
 function attention_grad_item!(dq, dk, dv, dout, o, lse, q, k, v, bias, mask, qlen, kvlen, off,
-                              scale::A, qscale::A, is_causal::Bool, window, h, b, i0, i1, ja, jb, ws) where {A}
-    (; kt, vt, buf, dkt, dvt, s, g, qs, dos, dqacc, delta) = ws
+                              scale::A, qscale::A, is_causal::Bool, window, h, b, i0, i1, ja, jb, ws,
+                              softcap) where {A}
+    (; kt, vt, buf, dkt, dvt, s, g, t, qs, dos, dqacc, delta) = ws
     hk = (h - 1) ÷ (size(q, 2) ÷ size(k, 2)) + 1
     # the output is zero at the padded queries
     i1 = min(i1, qlen)
@@ -229,7 +259,7 @@ function attention_grad_item!(dq, dk, dv, dout, o, lse, q, k, v, bias, mask, qle
                 attention_grad_query!(s[c], g[c], qs, dos, c, n, attention_window_skip(window, ic, off, j0),
                                       is_causal ? min(nt, ic + off - j0 + 1) : nt,
                                       active, q, dout, bias, mask, j0, ic, h, b, scale,
-                                      @inbounds(lse[h, ic, b]), @inbounds(delta[ic - i0 + 1]))
+                                      @inbounds(lse[h, ic, b]), @inbounds(delta[ic - i0 + 1]), t[c], softcap)
             end
             ii = i - i0 + 1
             attention_outputs!(dqacc, ii, s[1], s[2], kt, n)
@@ -254,7 +284,7 @@ end
 # of the longest segment has, as far as the segment goes.
 function attention_grad_round!(next, round, ws, dq, dk, dv, dout, o, lse, q, k, v, bias, mask,
                                q_offset, q_lengths, kv_lengths, seqs, scale, qscale, is_causal, window,
-                               (; rq, rk, nrq, nrk, nq))
+                               softcap, (; rq, rk, nrq, nrk, nq))
     Hk = size(k, 2)
     r = size(q, 2) ÷ Hk
     nx = min(nrq, nrk)
@@ -279,14 +309,16 @@ function attention_grad_round!(next, round, ws, dq, dk, dv, dout, o, lse, q, k, 
         # the query heads sharing these keys, and the queries in tiles
         for h in ((hk - 1) * r + 1):(hk * r), i0 in ia:nq:ib
             attention_grad_item!(dqs, dks, dvs, dos, os, lses, qs, ks, vs, bias, mask, qlen, kvlen, off,
-                                 scale, qscale, is_causal, window, h, b, i0, min(i0 + nq - 1, ib), ja, jb, ws)
+                                 scale, qscale, is_causal, window, h, b, i0, min(i0 + nq - 1, ib), ja, jb, ws,
+                                 softcap)
         end
     end
     return nothing
 end
 
 function fused_attention_grad(::CPU, dout, o, lse, q::AA4{T}, k, v, bias, mask, q_offset, q_lengths,
-                              kv_lengths, seqs, scale::A, qscale::A, is_causal::Bool, window) where {T,A}
+                              kv_lengths, seqs, scale::A, qscale::A, is_causal::Bool, window,
+                              softcap=nothing) where {T,A}
     D, Dv, Lq, Lk = size(q, 1), size(v, 1), seqs.maxlen_q, seqs.maxlen_kv
     nheads = size(k, 2) * seqs.n                    # key/value heads, over the sequences
     work = Lq * attention_window_keys(window, Lk) * size(q, 2) * seqs.n * (2 * D + 3 * Dv)
@@ -305,7 +337,7 @@ function fused_attention_grad(::CPU, dout, o, lse, q::AA4{T}, k, v, bias, mask, 
         next = Threads.Atomic{Int}(1)
         run(ws) = attention_grad_round!(next, round, ws, dq, dk, dv, dout, o, lse, q, k, v, bias, mask,
                                         q_offset, q_lengths, kv_lengths, seqs, scale, qscale, is_causal, window,
-                                        sched)
+                                        softcap, sched)
         ntasks == 1 ? run(wss[1]) : foreach(wait, [Threads.@spawn(run(ws)) for ws in wss])
     end
     return attention_narrow(T, dq), attention_narrow(T, dk), attention_narrow(T, dv)
@@ -558,7 +590,9 @@ function attention_grad_launch!(backend, dx, xo, xw, yo, yw, z, lse, delta, bias
 end
 
 function fused_attention_grad(backend::Backend, dout, o, lse, q, k, v, bias, mask, q_offset, q_lengths,
-                              kv_lengths, seqs, scale::A, qscale::A, is_causal::Bool, window) where {A}
+                              kv_lengths, seqs, scale::A, qscale::A, is_causal::Bool, window,
+                              softcap=nothing) where {A}
+    softcap === nothing || throw(ArgumentError("The GPU kernels of the fused attention have no `softcap`."))
     (; q_ends, kv_ends, n, maxlen_q, maxlen_kv) = seqs
     delta = dropdims(mapreduce(attention_wide_prod, +, dout, o; dims=1); dims=1)
     dq = attention_grad_launch!(backend, similar(q), q, k, dout, v, k, lse, delta, bias, mask, q_offset, window,

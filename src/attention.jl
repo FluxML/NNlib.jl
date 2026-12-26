@@ -3,7 +3,7 @@ const AA4{T} = AbstractArray{T,4}
 const AA{N,T} = AbstractArray{T,N}
 
 """
-    scaled_dot_product_attention(query, key, value, [bias]; [fdrop, mask, scale, is_causal, window, q_offset, q_lengths, kv_lengths, q_segments, kv_segments, maxlen])
+    scaled_dot_product_attention(query, key, value, [bias]; [fdrop, mask, scale, softcap, is_causal, window, q_offset, q_lengths, kv_lengths, q_segments, kv_segments, maxlen])
     sdpa(query, key, value, [bias]; kws...)
 
 Multihead dot product attention used in transformer architectures, with an explicit
@@ -44,6 +44,10 @@ weights too.
           See [`make_causal_mask`](@ref) for creating causal masks. Default `nothing`.
 - `scale`: The multiplier used to scale the `queryᵀ * key` dot products before
           the softmax. Default `nothing`, meaning `1 / √(qk_head_dim)`.
+- `softcap`: Either `nothing` or a positive number `c`, which caps the scaled logits `s`
+          to `c * tanh(s / c)` before the `bias` and the masks are applied. This is the
+          `attn_logit_softcapping` of Gemma 2 and the `softcap` of FlashAttention.
+          Default `nothing`.
 - `is_causal`: If `true`, a causal mask is applied so that each query position can
           only attend to key positions up to and including its own. Equivalent to
           `mask = make_causal_mask(query; dims=3)` for equal query and key lengths, but
@@ -109,7 +113,8 @@ and GPU arrays of `Float16`, `Float32` and `Float64` take, and on the GPU those 
 `BFloat16`, with any of the arguments above. The `bias` and the `mask`, if any, have to
 be on the device of the inputs. On the GPU, a call with few queries per sequence, as in
 decoding with a key-value cache, splits the keys of each sequence over several blocks,
-and reads them once for all the query heads sharing them.
+and reads them once for all the query heads sharing them. With a `softcap`, only `Array`s
+take the fused implementation, and under Enzyme they take the materialized one.
 
 Any other call takes the materialized implementation, which forms the weights.
 [`NNlib.is_fused_attention`](@ref) tells which of the two a call takes. With a `window`,
@@ -131,7 +136,7 @@ gradient. It supports `scale`, `is_causal`, `q_lengths`, `kv_lengths` and groupe
 attention. cuDNN.jl 6.5 also supports bottom-right causal masks, sliding windows and packed
 sequences. It requires:
 
-- no `bias`, `fdrop` or `mask` (that is `nothing`, `identity` and `nothing`);
+- no `bias`, `fdrop`, `mask` or `softcap` (that is `nothing`, `identity`, `nothing` and `nothing`);
 - with an active causal mask, top-left or bottom-right alignment; without one, a
   window must be top-left aligned;
 - a head dimension that is a multiple of 8 and at most 256;
@@ -180,17 +185,19 @@ y = scaled_dot_product_attention(x, x, x; is_causal=true, q_segments=[5, 12, 3])
 function scaled_dot_product_attention(q::AbstractArray, k::AbstractArray, v::AbstractArray,
             bias=nothing; fdrop=identity, mask=nothing, scale=nothing,
             is_causal::Union{Bool,Symbol}=false, window=nothing, q_offset=0, q_lengths=nothing,
-            kv_lengths=nothing, q_segments=nothing, kv_segments=q_segments, maxlen=nothing)
+            kv_lengths=nothing, q_segments=nothing, kv_segments=q_segments, maxlen=nothing,
+            softcap=nothing)
     check_attention_inputs(q, k, v)
     check_causal(is_causal, q_offset)
     check_window(window)
+    check_softcap(softcap)
     is_causal = attention_causal_mask(q, k, is_causal, window, q_offset, kv_lengths,
                                      q_segments, kv_segments)
     batch_size = size(q)[4:end]
     q, k, v, bias, mask, q_offset, q_lengths, kv_lengths, segments =
         collapse_attention_inputs(q, k, v, bias, mask, q_offset, q_lengths, kv_lengths,
                                   q_segments, kv_segments, maxlen)
-    x = _scaled_dot_product_attention(q, k, v, bias; fdrop, mask, scale, is_causal, window,
+    x = _scaled_dot_product_attention(q, k, v, bias; fdrop, mask, scale, softcap, is_causal, window,
                                       q_offset, q_lengths, kv_lengths, segments)
     return reshape(x, size(x, 1), size(x, 2), size(x, 3), batch_size...)
 end
@@ -218,42 +225,45 @@ _scaled_dot_product_attention(q::AA4, k::AA4, v::AA4, bias; kws...) =
 # method doesn't finish.
 function generic_attention(q::AA4, k::AA4, v::AA4, bias;
             fdrop, mask, scale, is_causal, q_offset, q_lengths, kv_lengths, segments=nothing,
-            window=nothing)
+            window=nothing, softcap=nothing)
     segments === nothing &&
-        return unsegmented_attention(q, k, v, bias; fdrop, mask, scale, is_causal, q_offset,
+        return unsegmented_attention(q, k, v, bias; fdrop, mask, scale, softcap, is_causal, q_offset,
                                      q_lengths, kv_lengths, window)
     is_causal, q_offset = causal_offsets(q, k, is_causal, q_offset, q_lengths, kv_lengths)
     is_causal, q_offset, window = attention_band(is_causal, q_offset, window)
-    if fused_attention_applies(q, k, v, bias, fdrop, mask) && fused_attention_differentiable(q, bias) &&
-            fused_attention_segments(segments)
-        return fused_attention(q, k, v, bias, mask, scale, is_causal, q_offset, q_lengths, kv_lengths,
-                               segments, window)
+    if fused_attention_applies(q, k, v, bias, fdrop, mask) && fused_attention_softcap(q, softcap) &&
+            fused_attention_differentiable(q, bias, softcap) && fused_attention_segments(segments)
+        return capped_fused_attention(softcap, q, k, v, bias, mask, scale, is_causal, q_offset, q_lengths,
+                                      kv_lengths, segments, window)
     end
-    return packed_attention(q, k, v; fdrop, scale, is_causal, window, q_offset, q_lengths, kv_lengths,
-                            segments)
+    return packed_attention(q, k, v; fdrop, scale, softcap, is_causal, window, q_offset, q_lengths,
+                            kv_lengths, segments)
 end
 
 function unsegmented_attention(q::AA4, k::AA4, v::AA4, bias;
-            fdrop, mask, scale, is_causal, q_offset, q_lengths, kv_lengths, window=nothing)
+            fdrop, mask, scale, is_causal, q_offset, q_lengths, kv_lengths, window=nothing, softcap=nothing)
     is_causal, q_offset = causal_offsets(q, k, is_causal, q_offset, q_lengths, kv_lengths)
     is_causal, q_offset, window = attention_band(is_causal, q_offset, window)
-    fused_attention_applies(q, k, v, bias, fdrop, mask) && fused_attention_differentiable(q, bias) &&
-        return fused_attention(q, k, v, bias, mask, scale, is_causal, q_offset, q_lengths, kv_lengths,
-                               nothing, window)
-    return materialized_attention(q, k, v, bias; fdrop, mask, scale, is_causal, window, q_offset, q_lengths,
-                                  kv_lengths)
+    fused_attention_applies(q, k, v, bias, fdrop, mask) && fused_attention_softcap(q, softcap) &&
+        fused_attention_differentiable(q, bias, softcap) &&
+        return capped_fused_attention(softcap, q, k, v, bias, mask, scale, is_causal, q_offset, q_lengths,
+                                      kv_lengths, nothing, window)
+    return materialized_attention(q, k, v, bias; fdrop, mask, scale, softcap, is_causal, window, q_offset,
+                                  q_lengths, kv_lengths)
 end
 
 # The output of the materialized implementation, over the band of the window only where
 # that has fewer pairs of a query and a key than the whole.
 function materialized_attention(q::AA4, k::AA4, v::AA4, bias; fdrop, mask, scale, is_causal, window=nothing,
-                                q_offset=0, q_lengths=nothing, kv_lengths=nothing, segments=nothing)
+                                q_offset=0, q_lengths=nothing, kv_lengths=nothing, segments=nothing,
+                                softcap=nothing)
     is_causal, q_offset = causal_offsets(q, k, is_causal, q_offset, q_lengths, kv_lengths)
     is_causal, q_offset, window = attention_band(is_causal, q_offset, window)
     segments === nothing && banded_attention_cheaper(size(q, 1) + size(v, 1), size(q, 3), size(k, 3), window) &&
-        return banded_attention(q, k, v, bias; fdrop, mask, scale, window, q_offset, q_lengths, kv_lengths)
-    x, _ = _attention(q, k, v, bias; fdrop, mask, scale, is_causal, window, q_offset, q_lengths, kv_lengths,
-                      segments)
+        return banded_attention(q, k, v, bias; fdrop, mask, scale, softcap, window, q_offset, q_lengths,
+                                kv_lengths)
+    x, _ = _attention(q, k, v, bias; fdrop, mask, scale, softcap, is_causal, window, q_offset, q_lengths,
+                      kv_lengths, segments)
     return x
 end
 
@@ -287,18 +297,20 @@ y, α = scaled_dot_product_attention_with_weights(q, k, v)
 function scaled_dot_product_attention_with_weights(q::AbstractArray, k::AbstractArray,
             v::AbstractArray, bias=nothing; fdrop=identity, mask=nothing, scale=nothing,
             is_causal::Union{Bool,Symbol}=false, window=nothing, q_offset=0, q_lengths=nothing,
-            kv_lengths=nothing, q_segments=nothing, kv_segments=q_segments, maxlen=nothing)
+            kv_lengths=nothing, q_segments=nothing, kv_segments=q_segments, maxlen=nothing,
+            softcap=nothing)
     check_attention_inputs(q, k, v)
     check_causal(is_causal, q_offset)
     check_window(window)
+    check_softcap(softcap)
     is_causal = attention_causal_mask(q, k, is_causal, window, q_offset, kv_lengths,
                                      q_segments, kv_segments)
     batch_size = size(q)[4:end]
     q, k, v, bias, mask, q_offset, q_lengths, kv_lengths, segments =
         collapse_attention_inputs(q, k, v, bias, mask, q_offset, q_lengths, kv_lengths,
                                   q_segments, kv_segments, maxlen)
-    x, α = _attention(q, k, v, bias; fdrop, mask, scale, is_causal, window, q_offset, q_lengths,
-                      kv_lengths, segments)
+    x, α = _attention(q, k, v, bias; fdrop, mask, scale, softcap, is_causal, window, q_offset,
+                      q_lengths, kv_lengths, segments)
     x = reshape(x, size(x, 1), size(x, 2), size(x, 3), batch_size...)
     α = reshape(α, size(α, 1), size(α, 2), size(α, 3), batch_size...)
     return x, α
@@ -319,22 +331,25 @@ implementation is differentiated where the fused one has no gradient, as with a 
 function is_fused_attention(q::AbstractArray, k::AbstractArray, v::AbstractArray,
             bias=nothing; fdrop=identity, mask=nothing, scale=nothing,
             is_causal::Union{Bool,Symbol}=false, window=nothing, q_offset=0, q_lengths=nothing,
-            kv_lengths=nothing, q_segments=nothing, kv_segments=q_segments, maxlen=nothing)
+            kv_lengths=nothing, q_segments=nothing, kv_segments=q_segments, maxlen=nothing,
+            softcap=nothing)
     check_attention_inputs(q, k, v)
     check_causal(is_causal, q_offset)
     check_window(window)
+    check_softcap(softcap)
     is_causal = attention_causal_mask(q, k, is_causal, window, q_offset, kv_lengths,
                                      q_segments, kv_segments)
     q, k, v, bias, mask, q_offset, q_lengths, kv_lengths, segments =
         collapse_attention_inputs(q, k, v, bias, mask, q_offset, q_lengths, kv_lengths,
                                   q_segments, kv_segments, maxlen)
-    return _is_fused_attention(q, k, v, bias; fdrop, mask, scale, is_causal, window,
+    return _is_fused_attention(q, k, v, bias; fdrop, mask, scale, softcap, is_causal, window,
                                q_offset, q_lengths, kv_lengths, segments)
 end
 
 # To be overloaded together with `_scaled_dot_product_attention`.
-_is_fused_attention(q::AA4, k::AA4, v::AA4, bias; fdrop, mask, segments=nothing, kws...) =
-    fused_attention_applies(q, k, v, bias, fdrop, mask) && fused_attention_segments(segments)
+_is_fused_attention(q::AA4, k::AA4, v::AA4, bias; fdrop, mask, segments=nothing, softcap=nothing, kws...) =
+    fused_attention_applies(q, k, v, bias, fdrop, mask) && fused_attention_softcap(q, softcap) &&
+    fused_attention_segments(segments)
 
 function check_attention_inputs(q::AbstractArray, k::AbstractArray, v::AbstractArray)
     ndims(q) == ndims(k) == ndims(v) || throw(ArgumentError("""
@@ -398,6 +413,14 @@ check_window(window) = throw(ArgumentError(
     "`window` must be `nothing` or a positive integer, got $(typeof(window))."))
 
 @non_differentiable check_window(::Any...)
+
+check_softcap(softcap::Nothing) = nothing
+check_softcap(softcap::Real) = isfinite(softcap) && softcap > 0 ? nothing : throw(ArgumentError(
+    "`softcap` must be a positive finite number, got $softcap."))
+check_softcap(softcap) = throw(ArgumentError(
+    "`softcap` must be `nothing` or a positive number, got $(typeof(softcap))."))
+
+@non_differentiable check_softcap(::Any...)
 
 # Check host metadata before collapse_attention_inputs copies it to the device.
 function attention_causal_mask(q, k, is_causal, window, q_offset, kv_lengths, q_segments, kv_segments)
@@ -602,7 +625,7 @@ fused_attention_segments(segments::AttentionSegments) =
 
 # Materialized implementation, returning both the attention output and the weights `α`.
 function _attention(q::AA4, k::AA4, v::AA4, bias; fdrop, mask, scale, is_causal, window=nothing,
-                    q_offset=0, q_lengths=nothing, kv_lengths=nothing, segments=nothing)
+                    q_offset=0, q_lengths=nothing, kv_lengths=nothing, segments=nothing, softcap=nothing)
     # [q] = [qk_head_dim, nheads, q_len, batch_size]
     # [k] = [qk_head_dim, nkvheads, kv_len, batch_size]
     # [v] = [v_head_dim,  nkvheads, kv_len, batch_size]
@@ -611,14 +634,14 @@ function _attention(q::AA4, k::AA4, v::AA4, bias; fdrop, mask, scale, is_causal,
     if segments !== nothing
         mask, valid = packed_attention_mask(q, k, is_causal, window, q_offset, q_lengths, kv_lengths,
                                             segments)
-        x, α = _attention(q, k, v, bias; fdrop, mask, scale, is_causal=false)
+        x, α = _attention(q, k, v, bias; fdrop, mask, scale, softcap, is_causal=false)
         return x .* reshape(valid, 1, 1, :, 1), α .* reshape(valid, 1, :, 1, 1)
     end
     mask = attention_mask(q, k, mask, is_causal, window, q_offset, q_lengths, kv_lengths)
     # grouped-query attention: each group of `r` query heads shares a key/value head
     r = size(q, 2) ÷ size(k, 2)
 
-    α = _attention_weights(q, k, bias, fdrop, mask, scale, q_lengths, r)
+    α = _attention_weights(q, k, bias, fdrop, mask, scale, q_lengths, r; softcap)
     # [α] = [kv_len, q_len, nheads, batch_size]
 
     # The following permutedims and batched_mul are equivalent to
@@ -630,7 +653,8 @@ function _attention(q::AA4, k::AA4, v::AA4, bias; fdrop, mask, scale, is_causal,
     return x, α
 end
 
-function _attention_weights(q::AA4{T}, k::AA4, bias, fdrop, mask, scale, q_lengths=nothing, r=1) where T
+function _attention_weights(q::AA4{T}, k::AA4, bias, fdrop, mask, scale, q_lengths=nothing, r=1;
+                            softcap=nothing) where T
     s = scale === nothing ? inv(√T(size(q, 1))) : T(scale)
     # The following permutedims and batched_mul are equivalent to
     # @tullio logits[j, i, h, b] := s * q[d, h, i, b] * k[d, (h - 1) ÷ r + 1, j, b]
@@ -639,12 +663,20 @@ function _attention_weights(q::AA4{T}, k::AA4, bias, fdrop, mask, scale, q_lengt
     logits = batched_mul(kt, qt)
     # [logits] = [kv_len, q_len, nheads, batch_size]
 
+    logits = apply_attn_softcap(logits, softcap)
     logits = apply_attn_bias(logits, bias)
     logits = apply_attn_mask(logits, mask)
 
     α = softmax(logits, dims=1)
     α = apply_query_lengths(α, q_lengths)
     return fdrop(α)
+end
+
+apply_attn_softcap(logits, softcap::Nothing) = logits
+
+function apply_attn_softcap(logits, softcap)
+    c = eltype(logits)(softcap)
+    return c .* tanh.(logits ./ c)
 end
 
 apply_attn_bias(logits, bias::Nothing) = logits
@@ -730,13 +762,13 @@ combine_masks(mask, m) = mask .& m
 # takes. Memory and compute then grow as `q_len * (C + window)` rather than as
 # `q_len * kv_len`.
 function banded_attention(q::AA4, k::AA4, v::AA4, bias; fdrop, mask, scale, window::Int, q_offset,
-                          q_lengths, kv_lengths)
+                          q_lengths, kv_lengths, softcap=nothing)
     C = attention_block_size(size(q, 1) + size(v, 1), window, size(q, 3))
     blocks = attention_blocks(q, k, C, window, q_offset, q_lengths, kv_lengths)
     mask = combine_masks(attention_mask_band(mask, blocks), blocks.kv_valid)
     x, _ = _attention(gather_positions(q, blocks.q), gather_positions(k, blocks.kv),
                       gather_positions(v, blocks.kv), attention_band_of(bias, blocks); fdrop, mask, scale,
-                      is_causal=true, window, q_offset=window - 1, q_lengths=blocks.q_lengths)
+                      softcap, is_causal=true, window, q_offset=window - 1, q_lengths=blocks.q_lengths)
     # [x] = [v_head_dim, nheads, C, nblocks]: the blocks of a batch element are consecutive
     x = reshape(x, size(x, 1), size(x, 2), :, size(q, 4))
     return x[:, :, 1:size(q, 3), :]
@@ -809,12 +841,12 @@ attention_mask_band(mask, blocks) = attention_band_of(mask, blocks)
 # in the padded batch. Long segments among short ones pad to many times the positions they
 # have.
 function packed_attention(q::AA4, k::AA4, v::AA4; fdrop, scale, is_causal::Bool, window, q_offset,
-                          q_lengths, kv_lengths, segments::AttentionSegments)
+                          q_lengths, kv_lengths, segments::AttentionSegments, softcap=nothing)
     padded_segments_cheaper(q, v, segments, window) &&
-        return padded_segments_attention(q, k, v; fdrop, scale, is_causal, window, q_offset, q_lengths,
-                                         kv_lengths, segments)
+        return padded_segments_attention(q, k, v; fdrop, scale, softcap, is_causal, window, q_offset,
+                                         q_lengths, kv_lengths, segments)
     mask, valid = packed_attention_mask(q, k, is_causal, window, q_offset, q_lengths, kv_lengths, segments)
-    x = unsegmented_attention(q, k, v, nothing; fdrop, mask, scale, is_causal=false, window=nothing,
+    x = unsegmented_attention(q, k, v, nothing; fdrop, mask, scale, softcap, is_causal=false, window=nothing,
                               q_offset=0, q_lengths=nothing, kv_lengths=nothing)
     return x .* reshape(valid, 1, 1, :, 1)
 end
@@ -826,13 +858,13 @@ function padded_segments_cheaper(q::AA4, v::AA4, s::AttentionSegments, window)
 end
 
 function padded_segments_attention(q::AA4, k::AA4, v::AA4; fdrop, scale, is_causal, window, q_offset,
-                                   q_lengths, kv_lengths, segments::AttentionSegments)
+                                   q_lengths, kv_lengths, segments::AttentionSegments, softcap=nothing)
     (; maxlen_q, maxlen_kv) = segments
     qi = padded_segment_indices(segments.q_sizes, segments.q_ends, maxlen_q)
     ki = padded_segment_indices(segments.kv_sizes, segments.kv_ends, maxlen_kv)
     x = unsegmented_attention(gather_positions(q, qi), gather_positions(k, ki), gather_positions(v, ki),
-                              nothing; fdrop, mask=nothing, scale, is_causal, window, q_offset, q_lengths,
-                              kv_lengths)
+                              nothing; fdrop, mask=nothing, scale, softcap, is_causal, window, q_offset,
+                              q_lengths, kv_lengths)
     # [x] = [v_head_dim, nheads, maxlen_q, nsegments]
     id, pos = segment_positions(segments.q_sizes, segments.q_ends, size(q, 3))
     x = gather_positions(x, pos .+ maxlen_q .* (id .- 1) .+ 1)
