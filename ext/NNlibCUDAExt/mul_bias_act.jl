@@ -5,15 +5,11 @@ const LtFloat = Union{Float16,BFloat16,Float32,Float64}
 
 # `nothing` for an activation to apply after the product. cuBLASLt's GELU is `gelu_tanh`, but
 # with an error of 4e-6 in Float32 and 3e-10 in Float64: it is used in half precision only.
+# Its RELU is not used, as it returns 0 for NaN.
 lt_epilogue(σ, ::Type) = nothing
 lt_epilogue(::typeof(identity), ::Type) = CUBLAS.CUBLASLT_EPILOGUE_BIAS
 lt_epilogue(::typeof(NNlib.gelu_tanh), ::Type{<:Union{Float16,BFloat16}}) =
     CUBLAS.CUBLASLT_EPILOGUE_GELU_BIAS
-
-# cuBLASLt's RELU returns 0 for NaN, and so does cuDNN's, which `relu.(y)` calls when cuDNN is
-# loaded. `relu.(y .+ b)` keeps NaN, so nothing is fused for `relu`.
-lt_fuses(σ) = true
-lt_fuses(::typeof(relu)) = false
 
 lt_scale_type(::Type{T}) where {T} = T
 lt_scale_type(::Type{BFloat16}) = Float32
@@ -94,7 +90,7 @@ end
 function NNlib.mul_bias_act!(y::DenseCuMatrix{T}, W::DenseCuMatrix{T}, x::DenseCuMatrix{T},
                              b::DenseCuVector{T}, σ=identity) where {T<:LtFloat}
     # Enzyme and Mooncake differentiate this code, and can't see through the library call.
-    if lt_fuses(σ) && !NNlib.within_gradient(W)
+    if !NNlib.within_gradient(W)
         if lt_epilogue(σ, T) === nothing
             lt_mul_bias_act!(y, W, x, b, identity) && return bias_act!(σ, y, false)
         else
@@ -114,11 +110,7 @@ end
 function ChainRulesCore.rrule(cfg::RuleConfig{>:HasReverseMode}, ::typeof(mul_bias_act),
                               W::DenseCuMatrix{T}, x::DenseCuMatrix{T}, b::DenseCuVector{T},
                               σ) where {T<:LtFloat}
-    y, back = if lt_fuses(σ)
-        rrule(cfg, bias_act!, σ, mul_bias_act(W, x, b, identity), false)
-    else
-        rrule(cfg, bias_act!, σ, W * x, b)
-    end
+    y, back = rrule(cfg, bias_act!, σ, mul_bias_act(W, x, b, identity), false)
     function mul_bias_act_pullback(Δ)
         dz = unthunk(back(Δ)[3])
         return NoTangent(), @thunk(dz * x'), @thunk(W' * dz), NNlib._unbroadcast(dz, b), NoTangent()

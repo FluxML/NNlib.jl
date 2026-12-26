@@ -19,7 +19,7 @@ const CUDAExt = Base.get_extension(NNlib, :NNlibCUDAExt)
         end
     end
 
-    # The `relu` of cuBLASLt, at some shapes, and that of cuDNN return 0 for NaN.
+    # cuBLASLt's own `relu` returns 0 for NaN, at some shapes.
     @testset "NaN, $T, $σ" for T in (Float16, BFloat16, Float32, Float64), σ in (identity, relu, gelu)
         for (m, k, n) in ((30, 1, 1), (256, 128, 64))
             W, x, b = data(T, m, k, n)
@@ -73,7 +73,7 @@ const CUDAExt = Base.get_extension(NNlib, :NNlibCUDAExt)
         @test all(fetch, tasks)
     end
 
-    # Nothing is fused for `relu`, and only the bias for `gelu`.
+    # The gradient of `relu` needs only the output, that of `gelu` also the input.
     @testset "gradient, $σ" for σ in (relu, gelu)
         W, x, b = randn(4, 3), randn(3, 5), randn(4)
         gputest((W, x, b) -> mul_bias_act(W, x, b, σ), W, x, b)
