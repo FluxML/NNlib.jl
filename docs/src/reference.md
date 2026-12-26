@@ -228,4 +228,6 @@ NNlib.glu
 NNlib.swiglu
 NNlib.within_gradient
 bias_act!
+mul_bias_act
+mul_bias_act!
 ```
