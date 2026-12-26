@@ -16,6 +16,7 @@ using cuDNN: CUDNN_SOFTMAX_LOG, CUDNN_SOFTMAX_MODE_INSTANCE,
 # softmax axis is long (see #513), and the permute-to-leading trick costs more in
 # transposes than it saves. softmaxdims returns nothing in those cases.
 function softmaxdims(x, dims)
+    isempty(x) && return nothing  # cuDNN rejects empty tensors, use the generic kernels
     dims === Colon() && return (1, 1, length(x), 1)
     mind, maxd = minimum(dims), maximum(dims)
     # require a leading (mind == 1), contiguous block of softmax dims

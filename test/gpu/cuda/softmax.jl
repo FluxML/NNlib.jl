@@ -97,3 +97,17 @@ end
     # Past 65504, a Float16 sum overflows.
     @test collect(logsumexp(CUDA.zeros(Float16, 128256, 1); dims = 1)) == fill(log(128256f0), 1, 1)
 end
+
+@testset "empty arrays (#965)" begin
+    for sz in [(3, 0), (0, 3), (0, 0)], dims in (1, 2)
+        x = cu(zeros(Float32, sz))
+        y = softmax(x; dims)
+        y2 = logsoftmax(x; dims)
+        @test y isa CuArray && size(y) == sz
+        @test y2 isa CuArray && size(y2) == sz
+        @test size(∇softmax!(similar(x), x, y; dims)) == sz
+        @test size(∇logsoftmax!(similar(x), x, y2; dims)) == sz
+        @test size(Zygote.gradient(x -> sum(softmax(x; dims)), x)[1]) == sz
+        @test size(Zygote.gradient(x -> sum(logsoftmax(x; dims)), x)[1]) == sz
+    end
+end
