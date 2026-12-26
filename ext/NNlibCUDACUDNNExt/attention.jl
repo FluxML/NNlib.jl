@@ -85,8 +85,11 @@ ChainRulesCore.@non_differentiable cudnn_sdpa_output(::Any...)
 function _scaled_dot_product_attention(q::DenseCuArray{T,4}, k::DenseCuArray{T,4},
                                        v::DenseCuArray{T,4}, bias;
                                        fdrop, mask, scale, is_causal, window,
-                                       q_offset, q_lengths, kv_lengths, segments) where {T<:CUDNNSDPAFloat}
+                                       q_offset, q_lengths, kv_lengths, segments,
+                                       softcap=nothing) where {T<:CUDNNSDPAFloat}
     kws = (; is_causal, window, q_offset, q_lengths, kv_lengths, segments)
+    softcap === nothing ||
+        return NNlib.generic_attention(q, k, v, bias; fdrop, mask, scale, softcap, kws...)
     options = cudnn_sdpa_options(q, k; kws...)
     out = cudnn_sdpa_output(q, k, v, bias, fdrop, mask, options, segments)
     out === nothing && return NNlib.generic_attention(q, k, v, bias; fdrop, mask, scale, kws...)
@@ -96,7 +99,10 @@ end
 function _is_fused_attention(q::DenseCuArray{T,4}, k::DenseCuArray{T,4},
                              v::DenseCuArray{T,4}, bias;
                              fdrop, mask, scale, is_causal, window,
-                             q_offset, q_lengths, kv_lengths, segments) where {T<:CUDNNSDPAFloat}
+                             q_offset, q_lengths, kv_lengths, segments,
+                             softcap=nothing) where {T<:CUDNNSDPAFloat}
+    # cuDNN has no soft cap, nor the fused kernels of the GPU backends
+    softcap === nothing || return false
     options = cudnn_sdpa_options(q, k; is_causal, window, q_offset, q_lengths, kv_lengths, segments)
     out = cudnn_sdpa_output(q, k, v, bias, fdrop, mask, options, segments)
     out === nothing && return NNlib.fused_attention_applies(q, k, v, bias, fdrop, mask) &&

@@ -278,6 +278,85 @@ end
                                                                        nothing, nothing, nothing)), bias)
 end
 
+@testset "softcap (issue #856)" begin
+    # The output with the logits computed directly, capped before the bias and the mask.
+    function softcap_reference(q, k, v, softcap; scale=inv(sqrt(size(q, 1))), bias=0, mask=true)
+        r = size(q, 2) ÷ size(k, 2)
+        s = [scale * sum(q[:, h, i, b] .* k[:, (h - 1) ÷ r + 1, j, b])
+             for j in axes(k, 3), i in axes(q, 3), h in axes(q, 2), b in axes(q, 4)]
+        α = softmax(ifelse.(mask, softcap .* tanh.(s ./ softcap) .+ bias, -Inf); dims=1)
+        return [sum(α[:, i, h, b] .* v[d, (h - 1) ÷ r + 1, :, b])
+                for d in axes(v, 1), h in axes(q, 2), i in axes(q, 3), b in axes(q, 4)]
+    end
+
+    q = rand(Float32, 8, 2, 3, 2)
+    @test NNlib.is_fused_attention(q, q, q; softcap=50)
+    for softcap in (0, -1.0, Inf, NaN, "50")
+        @test_throws ArgumentError scaled_dot_product_attention(q, q, q; softcap)
+    end
+
+    @testset "$T" for T in (Float32, Float64)
+        rtol = sqrt(eps(T))
+        # more keys than a tile holds, logits large enough for the cap to matter
+        q = randn(T, 10, 4, 37, 2)
+        k = randn(T, 10, 4, 301, 2)
+        v = randn(T, 7, 4, 301, 2)
+        c = T(2)
+        y = @inferred scaled_dot_product_attention(q, k, v; softcap=c)
+        @test y isa Array{T,4}
+        @test y ≈ softcap_reference(q, k, v, c) rtol=rtol
+        @test y ≈ materialized_attention(q, k, v; softcap=c) rtol=rtol
+        @test !(y ≈ scaled_dot_product_attention(q, k, v))
+        @test scaled_dot_product_attention(q, k, v; softcap=T(1e6)) ≈ scaled_dot_product_attention(q, k, v) rtol=rtol
+
+        mask = rand(Bool, 301, 37, 1, 2)
+        mask[1, :, :, :] .= true
+        bias = randn(T, 301, 37)
+        @test scaled_dot_product_attention(q, k, v, bias; softcap=c, mask, scale=T(0.3)) ≈
+              softcap_reference(q, k, v, c; bias, mask, scale=T(0.3)) rtol=rtol
+        @test first(scaled_dot_product_attention_with_weights(q, k, v, bias; softcap=c, mask)) ≈
+              softcap_reference(q, k, v, c; bias, mask) rtol=rtol
+        kg, vg = k[:, 1:2, :, :], v[:, 1:2, :, :]
+        @test scaled_dot_product_attention(q, kg, vg; softcap=c) ≈ softcap_reference(q, kg, vg, c) rtol=rtol
+        for kws in ((; is_causal=true, q_lengths=[37, 12], kv_lengths=[150, 301]),
+                    (; is_causal=true, window=50, q_offset=264))
+            @test scaled_dot_product_attention(q, k, v; softcap=c, kws...) ≈
+                  materialized_attention(q, k, v; softcap=c, kws...) rtol=rtol
+        end
+    end
+
+    # the materialized implementation over the band of a window, and packed sequences
+    x = randn(16, 2, 300, 1)
+    @test materialized_attention(x, x, x; softcap=2.0, is_causal=true, window=8) ≈
+          scaled_dot_product_attention(x, x, x; softcap=2.0, is_causal=true, window=8)
+    xp = randn(16, 2, 20)
+    @test scaled_dot_product_attention(xp, xp, xp; softcap=2.0, q_segments=[5, 12, 3]) ≈
+          materialized_attention(xp, xp, xp; softcap=2.0, q_segments=[5, 12, 3])
+    @test scaled_dot_product_attention(xp, xp, xp; softcap=2.0, q_segments=[5, 12, 3])[:, :, 1:5] ≈
+          scaled_dot_product_attention(xp[:, :, 1:5], xp[:, :, 1:5], xp[:, :, 1:5]; softcap=2.0)
+
+    # gradients: of the fused implementation against the materialized one, which goes
+    # through the tanh, and of that one against finite differences
+    q = randn(Float32, 10, 4, 37, 2)
+    k = randn(Float32, 10, 4, 301, 2)
+    v = randn(Float32, 7, 4, 301, 2)
+    w = randn(Float32, 7, 4, 37, 2)
+    mask = rand(Bool, 301, 37, 1, 2)
+    mask[1, :, :, :] .= true
+    for kws in ((;), (; mask, is_causal=true, q_lengths=[37, 12], kv_lengths=[150, 301]))
+        g = attention_gradients(scaled_dot_product_attention, w, q, k, v; softcap=2f0, kws...)
+        gm = attention_gradients(materialized_attention, w, q, k, v; softcap=2f0, kws...)
+        @test all(isapprox.(g, gm; rtol=1f-3))
+    end
+    ds = gradient(s -> sum(w .* scaled_dot_product_attention(q, k, v; scale=s, softcap=2f0)), 0.3f0)[1]
+    @test ds ≈ gradient(s -> sum(w .* materialized_attention(q, k, v; scale=s, softcap=2f0)), 0.3f0)[1] rtol=1f-3
+    qd, kd, vd, bd = randn(4, 2, 3, 2), randn(4, 2, 5, 2), randn(3, 2, 5, 2), randn(5, 3)
+    @test test_gradients((x...) -> scaled_dot_product_attention(x...; softcap=1.5, is_causal=true), qd, kd, vd, bd)
+    # the cap is a constant, in both implementations
+    @test gradient(c -> sum(w .* scaled_dot_product_attention(q, k, v; softcap=c)), 2f0) == (nothing,)
+    @test gradient(c -> sum(w .* materialized_attention(q, k, v; softcap=c)), 2f0) == (nothing,)
+end
+
 if NNLIB_TEST_ENZYME
 
 # Enzyme has rules of its own for the fused implementation: reverse mode calls its
@@ -308,6 +387,17 @@ if NNLIB_TEST_ENZYME
     Enzyme.autodiff(Enzyme.Reverse, Const(x -> sum(w .* scaled_dot_product_attention(x, x, x; is_causal=true))),
                     Active, Duplicated(x, dx))
     @test dx ≈ gradient(x -> sum(w .* materialized_attention(x, x, x; is_causal=true)), x)[1]
+    # a soft cap, which the rules do not take, keeps the call on the materialized implementation
+    dx = zero(x)
+    Enzyme.autodiff(Enzyme.Reverse, Const(x -> sum(w .* scaled_dot_product_attention(x, x, x; softcap=1.5))),
+                    Active, Duplicated(x, dx))
+    @test dx ≈ gradient(x -> sum(w .* materialized_attention(x, x, x; softcap=1.5)), x)[1]
+    # and the cap is a constant there too
+    dx = zero(x)
+    dc = Enzyme.autodiff(Enzyme.Reverse, Const((x, c) -> sum(w .* scaled_dot_product_attention(x, x, x; softcap=c))),
+                         Active, Duplicated(x, dx), Active(1.5))[1][2]
+    @test iszero(dc)
+    @test dx ≈ gradient(x -> sum(w .* materialized_attention(x, x, x; softcap=1.5)), x)[1]
 
     # Constant arguments next to active ones, as a cache of keys and values, in the fused
     # implementation, in the materialized one (with a bias) and with several batch dimensions.

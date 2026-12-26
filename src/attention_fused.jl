@@ -45,6 +45,11 @@ end
 
 fused_attention_arrays(q, k, v, bias, mask) = false
 
+# The kernels of the GPU backends have no soft cap: `Array`s alone take it fused.
+fused_attention_softcap(q, softcap) = softcap === nothing || q isa Array
+
+@non_differentiable fused_attention_softcap(::Any...)
+
 # A `bias` or `mask` the kernels can index: every dimension is full or a singleton.
 attention_broadcasts(x::Nothing, sz) = true
 attention_broadcasts(x::AbstractArray, sz) =
@@ -56,19 +61,26 @@ attention_broadcasts(x::AbstractArray, sz) =
 # of the softmax: the logarithm of the sum of the exponentials of the logits of each
 # query, as `lse[h, i, b]`.
 function fused_attention(q::AA4{T}, k::AA4{T}, v::AA4{T}, bias, mask, scale, is_causal::Bool,
-                         q_offset, q_lengths, kv_lengths, segments, window; lse=nothing) where {T}
+                         q_offset, q_lengths, kv_lengths, segments, window; lse=nothing,
+                         softcap=nothing) where {T}
     # the kernels take no empty array, but a check in `fused_attention_applies` would not
     # follow from the types
     any(isempty, (q, k, v)) &&
-        return materialized_attention(q, k, v, bias; fdrop=identity, mask, scale, is_causal, window,
+        return materialized_attention(q, k, v, bias; fdrop=identity, mask, scale, softcap, is_causal, window,
                                       q_offset, q_lengths, kv_lengths, segments)
+    A = attention_compute_type(T)
     o = similar(q, size(v, 1), size(q, 2), size(q, 3), size(q, 4))
     fused_attention!(get_backend(q), o, lse, q, k, v, attention_pad4(bias), attention_pad4(mask),
                      attention_vec_offsets(q_offset), attention_vec(q_lengths), attention_vec(kv_lengths),
-                     attention_seqs(q, k, segments), attention_scale(attention_compute_type(T), q, scale),
-                     is_causal, window)
+                     attention_seqs(q, k, segments), attention_scale(A, q, scale),
+                     is_causal, window, attention_softcap(A, softcap))
     return o
 end
+
+# `softcap` is a keyword of `fused_attention`, left out where there is none: the rules of
+# the Enzyme extension are for the call without keywords.
+capped_fused_attention(softcap::Nothing, args...) = fused_attention(args...)
+capped_fused_attention(softcap, args...) = fused_attention(args...; softcap)
 
 # The sequences the kernels go through: the batch elements, or the segments of packed
 # arrays, which end at `q_ends` and `kv_ends` along the sequence dimension of their only
@@ -80,6 +92,9 @@ attention_seqs(q, k, s::AttentionSegments) =
 
 attention_scale(::Type{A}, q, scale::Nothing) where {A} = inv(sqrt(A(size(q, 1))))
 attention_scale(::Type{A}, q, scale) where {A} = A(scale)
+
+attention_softcap(::Type{A}, softcap::Nothing) where {A} = nothing
+attention_softcap(::Type{A}, softcap) where {A} = A(softcap)
 
 attention_pad4(x::Nothing) = nothing
 attention_pad4(x::AbstractArray) = reshape(x, size(x, 1), size(x, 2), size(x, 3), size(x, 4))
@@ -232,6 +247,15 @@ end
     return nothing
 end
 
+# The soft cap of the logits `s[1:n]`, `softcap * tanh(s / softcap)`.
+@inline attention_softcap!(s, n, softcap::Nothing) = nothing
+@inline function attention_softcap!(s::Vector{A}, n, softcap::A) where {A}
+    @inbounds for j in 1:n
+        s[j] = softcap * tanh(s[j] / softcap)
+    end
+    return nothing
+end
+
 @inline attention_mask!(s, n, mask::Nothing, j0, i, h, b) = nothing
 @inline function attention_mask!(s::Vector{A}, n, mask::AbstractArray, j0, i, h, b) where {A}
     @inbounds for j in 1:n
@@ -245,7 +269,9 @@ end
 # query attends to those after the first `nskip` up to the `nvalid`-th, into weights
 # relative to the running maximum `m[ii]`, and rescales what was accumulated under the
 # previous one.
-function attention_softmax!(s::Vector{A}, n, nskip, nvalid, bias, mask, j0, i, h, b, m, l, oacc, ii) where {A}
+function attention_softmax!(s::Vector{A}, n, nskip, nvalid, bias, mask, j0, i, h, b, m, l, oacc, ii,
+                            softcap) where {A}
+    attention_softcap!(s, nvalid, softcap)
     attention_bias!(s, nvalid, bias, j0, i, h, b)
     attention_mask!(s, nvalid, mask, j0, i, h, b)
     @inbounds for j in (nvalid + 1):n
@@ -316,7 +342,7 @@ end
 # are valid and attend to the first `kvlen` keys, up to `i + off` for the query `i` with
 # a causal mask, from `i + off - window + 1` on within a band.
 function attention_item!(o::AbstractArray{T,4}, lse, q, k, v, bias, mask, qlen, kvlen, off,
-                         scale::A, is_causal::Bool, window, h, b, i0, i1, ws) where {T,A}
+                         scale::A, is_causal::Bool, window, h, b, i0, i1, ws, softcap) where {T,A}
     (; kt, vt, buf, s1, s2, oacc, m, l) = ws
     hk = (h - 1) ÷ (size(q, 2) ÷ size(k, 2)) + 1
     jmax = is_causal ? min(kvlen, i1 + off) : kvlen
@@ -340,8 +366,8 @@ function attention_item!(o::AbstractArray{T,4}, lse, q, k, v, bias, mask, qlen, 
             skip1, skip2 = attention_window_skip(window, i, off, j0), attention_window_skip(window, i2, off, j0)
             skip1 >= n1 && skip2 >= n && continue
             attention_logits!(s1, s2, kt, n, q, h, i, i2, b, scale)
-            attention_softmax!(s1, n, skip1, n1, bias, mask, j0, i, h, b, m, l, oacc, ii)
-            attention_softmax!(s2, n, skip2, n, bias, mask, j0, i2, h, b, m, l, oacc, ii + 1)
+            attention_softmax!(s1, n, skip1, n1, bias, mask, j0, i, h, b, m, l, oacc, ii, softcap)
+            attention_softmax!(s2, n, skip2, n, bias, mask, j0, i2, h, b, m, l, oacc, ii + 1, softcap)
             attention_outputs!(oacc, ii, s1, s2, vt, n)
         end
         j0 += nt
@@ -364,7 +390,7 @@ function attention_item!(o::AbstractArray{T,4}, lse, q, k, v, bias, mask, qlen, 
 end
 
 function fused_attention!(::CPU, o, lse, q, k, v, bias, mask, q_offset, q_lengths, kv_lengths, seqs,
-                          scale::A, is_causal::Bool, window) where {A}
+                          scale::A, is_causal::Bool, window, softcap=nothing) where {A}
     H, Lq, B = size(q, 2), seqs.maxlen_q, seqs.n
     # a task for every 2^16 multiply-adds at least: spawning one costs a few microseconds
     work = Lq * attention_window_keys(window, seqs.maxlen_kv) * H * B * (size(q, 1) + size(v, 1))
@@ -393,7 +419,7 @@ function fused_attention!(::CPU, o, lse, q, k, v, bias, mask, q_offset, q_length
                             attention_len(q_lengths, s, size(qs, 3)), attention_len(kv_lengths, s, size(ks, 3)),
                             attention_offset(q_offset, s), scale, is_causal, window, h,
                             attention_batch(seqs.q_ends, s),
-                            i0, min(i0 + nq - 1, size(qs, 3)), ws)
+                            i0, min(i0 + nq - 1, size(qs, 3)), ws, softcap)
         end
         return nothing
     end
@@ -777,7 +803,8 @@ end
 end
 
 function fused_attention!(backend::Backend, o, lse, q, k, v, bias, mask, q_offset, q_lengths, kv_lengths, seqs,
-                          scale::A, is_causal::Bool, window) where {A}
+                          scale::A, is_causal::Bool, window, softcap=nothing) where {A}
+    softcap === nothing || throw(ArgumentError("The GPU kernels of the fused attention have no `softcap`."))
     d = attention_decode_tiling(backend, q, k, v, seqs)
     d === nothing || return attention_decode!(backend, d, o, lse, q, k, v, bias, mask, q_offset, q_lengths,
                                               kv_lengths, seqs, scale, is_causal, window)
