@@ -29,6 +29,8 @@ using Zygote: Zygote
     @test occursin("enable_checkpointing", hlo)
     @test !occursin(r"disable_min_?cut", hlo)
     if checkpointing === 2
+        @test occursin("checkpoint_period = 3", hlo)
+        hlo = sprint(show, Reactant.@code_hlo optimize="enzyme-batch" run_scan(rx, rh, rc, Reactant.Periodic(2)))
         @test occursin("checkpoint_period = 2", hlo)
     end
 
@@ -45,6 +47,34 @@ using Zygote: Zygote
     end
     grad(x, h, c) = Enzyme.gradient(Enzyme.Reverse, Enzyme.Const(loss), x, h, c)
     @test all(isapprox.(map(Array, @jit(grad(rx, rh, rc))), Zygote.gradient(loss, x, h, c)))
+end
+
+@testset "Reactant: scan carry" begin
+    x = reshape(collect(1f0:5f0), 1, :)
+    s = zeros(Float32, 1)
+    rx, rs = Reactant.to_rarray.((x, s))
+    delay(x, s) = NNlib.scan((a, b) -> (a .+ b, a), x, s; dims=2)
+    y, state = delay(x, s)
+    ry, rstate = @jit delay(rx, rs)
+    @test Array(ry) == y
+    @test Array(rstate) == state
+
+    function aliased_scan(w, x)
+        function cell(a, s)
+            s === nothing && return (w, (h=w, c=w, prev=w))
+            h = s.h .+ s.prev .+ w .+ a
+            c = 2 .* s.c
+            return h .+ c, (h=h, c=c, prev=h)
+        end
+        return NNlib.scan(cell, x, nothing; dims=2)
+    end
+    w = ones(Float32, 1)
+    rw = Reactant.to_rarray(w)
+    y, state = aliased_scan(w, x)
+    ry, rstate = @jit aliased_scan(rw, rx)
+    @test Array(ry) == y
+    @test map(Array, rstate) == state
+    @test Array(rw) == w
 end
 
 # Reactant traces `BFloat16` as `TracedRNumber{BFloat16}`, for which `NNlibReactantExt`

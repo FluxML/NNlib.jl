@@ -4,8 +4,8 @@
 Run the recurrence `f(x_t, state) -> (y_t, next_state)` on `x` in order, where
 `x_t = selectdim(x, dims, t)`. Return the outputs stacked along `dims` and the
 last state. The first step determines the element type and axes of each output
-slice. Each `y_t` must be an array with those axes. An empty time axis throws an
-`ArgumentError`.
+slice. Each `y_t` must be an array with those axes. The step may also return the
+two values in a named tuple. An empty time axis throws an `ArgumentError`.
 
 With a ChainRules reverse-mode AD system such as Zygote, `checkpointing=true`
 saves the state every `isqrt(size(x, dims))` steps, and a positive integer `n`
@@ -14,10 +14,12 @@ so `f` must be deterministic and must leave its inputs unmodified. By default,
 the pullback saves the intermediate values for all steps.
 
 Reactant traces the recurrence as a loop. The state must keep the same structure
-and array shapes after the first step. `checkpointing=true` uses Reactant's automatic
-checkpointing, and an integer `n` also checkpoints every `n` steps, as
-`Reactant.Periodic(n)` on versions that have it. When `x` is a Reactant array, you can
-also pass a strategy such as `Reactant.Binomial(budget)`. With `mincut=true`, the
+and array shapes after the first step. Its traced leaves are carried by value,
+with independent wrappers between steps. `checkpointing=true` uses Reactant's automatic
+checkpointing. An integer `n` requests an interval of `n` steps by choosing
+`Reactant.Periodic(cld(size(x, dims) - 1, n))` on versions that support it.
+Reactant partitions the loop according to that checkpoint count. When tracing,
+you can also pass a strategy such as `Reactant.Binomial(budget)`. With `mincut=true`, the
 default of `Reactant.@trace`, Enzyme chooses by a min-cut which values of the loop body
 to cache for the reverse pass and which to recompute. It has no effect on other backends.
 
@@ -91,7 +93,13 @@ function _scan_step_rrule(cfg, f, x_t, state)
     project_x = ProjectTo(x_t)
     Result = typeof(result)
     function step_pullback(dy, dstate)
-        df, dx, ds = back(Tangent{Result}(project_y(dy), dstate))
+        cotangents = (project_y(dy), dstate)
+        Δ = if Result <: Union{NamedTuple,Pair}
+            Tangent{Result}(; NamedTuple{fieldnames(Result)}(cotangents)...)
+        else
+            Tangent{Result}(cotangents...)
+        end
+        df, dx, ds = back(Δ)
         return unthunk(df), project_x(unthunk(dx)), unthunk(ds)
     end
     return result, step_pullback
@@ -143,13 +151,14 @@ function rrule(cfg::RuleConfig{>:HasReverseMode}, ::typeof(scan), f, x::Abstract
                 df_t, dx_t, dstate = pullbacks[j](dy_t, dstate)
                 df = df + df_t
                 if !(dx_t isa AbstractZero)
+                    T = dx === nothing ? eltype(dx_t) : promote_type(eltype(dx), eltype(dx_t))
+                    T = isconcretetype(T) && T <: Number ? T : Any
                     if dx === nothing
-                        T = eltype(dx_t)
-                        dx = if isconcretetype(T) && T <: Number
-                            fill!(similar(x, T, axes(x)), zero(T))
-                        else
-                            fill!(similar(x, Any, axes(x)), ZeroTangent())
-                        end
+                        dx = fill!(similar(x, T, axes(x)), T === Any ? ZeroTangent() : zero(T))
+                    elseif T !== eltype(dx)
+                        promoted = similar(x, T, axes(x))
+                        promoted .= dx
+                        dx = promoted
                     end
                     selectdim(dx, dim, first(times) + i) .= dx_t
                 end
