@@ -1261,6 +1261,48 @@ end
     @test ∇meanpool(ones(1, 1, 1), meanpool(x, pdims), x, pdims) ≈ fill(1/3, 1, 1, 1)
 end
 
+@testset "adaptive and global pooling (issue #966)" begin
+    # One window size and stride per dimension, as Flux: 10 -> 4 gives 1:4, 3:6, 5:8, 7:10
+    x = reshape(Float64[1:10;], 10, 1, 1)
+    @test vec(adaptive_maxpool(x, (4,))) == [4, 6, 8, 10]
+    @test vec(adaptive_meanpool(x, (4,))) == [2.5, 4.5, 6.5, 8.5]
+
+    for nsd in 1:3
+        insize = (7, 9, 5)[1:nsd]
+        out = (3, 4, 2)[1:nsd]
+        x = rand(rng, insize..., 3, 2)
+        stride = insize .÷ out
+        k = insize .- (out .- 1) .* stride
+        @test size(adaptive_maxpool(x, out)) == (out..., 3, 2)
+        @test adaptive_maxpool(x, out) == maxpool(x, k; stride)
+        @test adaptive_meanpool(x, out) ≈ meanpool(x, k; stride)
+        @test adaptive_maxpool(x, insize) == x
+        @test adaptive_meanpool(x, insize) ≈ x
+
+        @test size(global_maxpool(x)) == (ntuple(_ -> 1, nsd)..., 3, 2)
+        @test vec(global_maxpool(x)) == vec(maximum(x; dims=1:nsd))
+        @test vec(global_meanpool(x)) ≈ vec(sum(x; dims=1:nsd) ./ prod(insize))
+        @test global_maxpool(global_maxpool(x)) == global_maxpool(x)
+        @test adaptive_meanpool(x, ntuple(_ -> 1, nsd)) ≈ global_meanpool(x)
+    end
+
+    # complex input goes through `meanpool`
+    z = rand(rng, ComplexF64, 4, 6, 2, 1)
+    @test adaptive_meanpool(z, (2, 3)) ≈ meanpool(z, (2, 2))
+    @test vec(global_meanpool(z)) ≈ vec(sum(z; dims=1:2) ./ 24)
+
+    x = rand(rng, 5, 5, 2, 1)
+    @test_throws ArgumentError adaptive_maxpool(x, (6, 2))
+    @test_throws ArgumentError adaptive_meanpool(x, (0, 2))
+    @test_throws ArgumentError adaptive_maxpool(x, (2,))
+    @test_throws ArgumentError adaptive_meanpool(x, (2, 2, 2))
+
+    # The functions add no AD rule, only the window computation in front of `maxpool`,
+    # whose rule is tested below. Distinct values, so that each window has one maximum.
+    x = Float64.(reshape(Random.randperm(rng, 7 * 9 * 2), 7, 9, 2, 1))
+    @test test_gradients(z -> adaptive_maxpool(z, (3, 4)), x)
+end
+
 @testset "AutoDiff: spatial_rank=$spatial_rank" for spatial_rank in (1, 2)
   # Use an input with distinct, well-separated values so that every pooling window has
   # a unique maximum. `maxpool` is non-differentiable at ties, where finite differences
