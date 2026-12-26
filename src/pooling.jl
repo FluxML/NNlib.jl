@@ -243,6 +243,119 @@ function lpnormpool(x, p::Real, k::NTuple{N, Integer}; pad=0, stride=k,
 end
 
 
+function adaptive_pool_window(x::AbstractArray, out::NTuple{N, Integer}) where N
+    ndims(x) == N + 2 || throw(ArgumentError(
+        "adaptive pooling to an output of size $out expects an input with $(N + 2) dimensions, got $(ndims(x))"))
+    insize = size(x)[1:N]
+    all(>(0), out) || throw(ArgumentError("adaptive pooling expects a positive output size, got $out"))
+    all(out .<= insize) || throw(ArgumentError(
+        "adaptive pooling expects an output size no larger than the input size $insize, got $out"))
+    stride = insize .÷ out
+    k = insize .- (out .- 1) .* stride
+    return k, stride
+end
+
+"""
+    adaptive_maxpool(x, out::NTuple{N, Integer})
+
+Max pool `x`, with `N` spatial dimensions followed by channel and batch, to the spatial size
+`out`. Each spatial dimension of size `n` and output size `m` uses one window size
+`n - (m - 1) * (n ÷ m)` and the stride `n ÷ m`, as Flux's `AdaptiveMaxPool`.
+
+When `n` is not a multiple of `m` the windows differ from PyTorch's `adaptive_max_pool`,
+whose window size varies: for `n = 10` and `m = 4` they are `1:4, 3:6, 5:8, 7:10` here,
+and `1:3, 3:5, 6:8, 8:10` in PyTorch.
+
+See also [`adaptive_meanpool`](@ref) and [`global_maxpool`](@ref).
+
+# Examples
+
+```jldoctest
+julia> x = reshape(Float32[1:10;], 10, 1, 1);
+
+julia> vec(adaptive_maxpool(x, (4,)))
+4-element Vector{Float32}:
+  4.0
+  6.0
+  8.0
+ 10.0
+```
+"""
+function adaptive_maxpool(x::AbstractArray, out::NTuple{N, Integer}) where N
+    k, stride = adaptive_pool_window(x, out)
+    return maxpool(x, k; stride)
+end
+
+"""
+    adaptive_meanpool(x, out::NTuple{N, Integer})
+
+Mean pool `x`, with `N` spatial dimensions followed by channel and batch, to the spatial
+size `out`, with the windows of [`adaptive_maxpool`](@ref), as Flux's `AdaptiveMeanPool`.
+When the input size is not a multiple of `out` these differ from PyTorch's
+`adaptive_avg_pool`.
+
+# Examples
+
+```jldoctest
+julia> x = reshape(Float32[1:10;], 10, 1, 1);
+
+julia> vec(adaptive_meanpool(x, (4,)))
+4-element Vector{Float32}:
+ 2.5
+ 4.5
+ 6.5
+ 8.5
+```
+"""
+function adaptive_meanpool(x::AbstractArray, out::NTuple{N, Integer}) where N
+    k, stride = adaptive_pool_window(x, out)
+    return meanpool(x, k; stride)
+end
+
+"""
+    global_maxpool(x)
+
+Max pool `x` over all its spatial dimensions, all but the last two (channel and batch),
+keeping them with size 1, as Flux's `GlobalMaxPool`.
+
+See also [`global_meanpool`](@ref) and [`adaptive_maxpool`](@ref).
+
+# Examples
+
+```jldoctest
+julia> x = reshape(Float32[1:12;], 2, 3, 2, 1);
+
+julia> size(global_maxpool(x))
+(1, 1, 2, 1)
+
+julia> vec(global_maxpool(x))
+2-element Vector{Float32}:
+  6.0
+ 12.0
+```
+"""
+global_maxpool(x::AbstractArray) = maxpool(x, size(x)[1:end-2])
+
+"""
+    global_meanpool(x)
+
+Mean pool `x` over all its spatial dimensions, all but the last two (channel and batch),
+keeping them with size 1, as Flux's `GlobalMeanPool`.
+
+# Examples
+
+```jldoctest
+julia> x = reshape(Float32[1:12;], 2, 3, 2, 1);
+
+julia> vec(global_meanpool(x))
+2-element Vector{Float32}:
+ 3.5
+ 9.5
+```
+"""
+global_meanpool(x::AbstractArray) = meanpool(x, size(x)[1:end-2])
+
+
 # Restricted to real `x`: complex `meanpool` has no direct rule and is instead
 # differentiated through its real/imaginary split (see the complex `meanpool`
 # above), while complex `maxpool`/`lpnormpool` are unsupported.

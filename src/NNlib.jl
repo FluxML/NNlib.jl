@@ -93,7 +93,8 @@ export ctc_loss
 
 include("pooling.jl")
 export maxpool, maxpool!, meanpool, meanpool!, lpnormpool, lpnormpool!,
-    ∇maxpool, ∇maxpool!, ∇meanpool, ∇meanpool!, ∇lpnormpool, ∇lpnormpool!
+    ∇maxpool, ∇maxpool!, ∇meanpool, ∇meanpool!, ∇lpnormpool, ∇lpnormpool!,
+    adaptive_maxpool, adaptive_meanpool, global_maxpool, global_meanpool
 
 include("padding.jl")
 export pad_constant, pad_repeat, pad_reflect, pad_zeros, pad_symmetric, pad_circular
