@@ -71,6 +71,28 @@ function causal_conv1d_testsuite(Backend)
         @test_throws ArgumentError NNlib.causal_conv1d(x, w; lengths=[1, 2, 3])
     end
 
+    # FluxML/NNlib.jl#973: products and sums that cancel or stall when rounded to half precision
+    halves = nameof(Backend) === :MetalBackend ? (Float16,) : (Float16, BFloat16)
+    @testset "half precision: $H" for H in halves
+        a, c = H(1.0078125), H(-1.015625)       # a^2 + c = 2^-14, and 0 with a rounded a^2
+        x, w = reshape([a, c, 0, 0], 1, 4, 1), reshape([a, 1, 1, 1], 4, 1)
+        @test conv(x, w)[1][4] === H(2^-14)
+        @test conv(x[:, 4:4, :], w; state=x[:, 1:3, :])[1][1] === H(2^-14)
+        x, bias = reshape([a, 0, 0, 0], 1, 4, 1), device([c])
+        @test conv(x, w; bias)[1][4] === H(2^-14)
+        @test conv(x[:, 4:4, :], w; bias, state=x[:, 1:3, :])[1][1] === H(2^-14)
+
+        pullback(x, w, bias) = Zygote.pullback((x, w, b) -> NNlib.causal_conv1d(x, w; bias=b)[1],
+                                               device(x), device(w), device(bias))[2]
+        dx, _, _ = pullback(x, w, H[0])(device(reshape([0, 0, c, a], 1, 4, 1)))
+        @test cpu(dx)[1] === H(2^-14)
+        n = 3000
+        _, dw, dbias = pullback(ones(H, 1, n, 1), ones(H, 4, 1), H[0])(device(ones(H, 1, n, 1)))
+        @test cpu(dw) == H.(reshape(n-3:n, 4, 1))
+        # Zygote can return the bias cotangent in the accumulation type.
+        @test only(cpu(dbias)) == eltype(dbias)(n)
+    end
+
     @testset "gradients" begin
         x, w = randn(rng, T, 5, 7, 2), randn(rng, T, 4, 5)
         bias, state = randn(rng, T, 5), randn(rng, T, 5, 3, 2)

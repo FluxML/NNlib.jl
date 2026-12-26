@@ -1529,15 +1529,15 @@ end
 
 # `causal_conv1d` of one token, a thread for each channel: its inputs `[state x]`
 @kernel inbounds=true cpu=false function causal_conv_step_kernel!(
-        y::AbstractArray{Y}, new_state::AbstractArray{S}, @Const(x), @Const(w), bias, @Const(state), len,
-        ::Val{K}) where {Y,S,K}
+        y, new_state::AbstractArray{S}, @Const(x), @Const(w), bias, @Const(state), len,
+        ::Val{K}, ::Val{A}) where {S,K,A}
     c, b = @index(Global, NTuple)
     xs = ntuple(Val(K)) do j
         @inline
         j < K ? (state === nothing ? zero(S) : S(state[c, j, b])) : S(x[c, 1, b])
     end
-    yc = sum(ntuple(j -> Y(w[j, c]) * Y(xs[j]), Val(K)))
-    y[c, 1, b] = bias === nothing ? yc : yc + Y(bias[c])
+    yc = sum(ntuple(j -> A(w[j, c]) * A(xs[j]), Val(K)))
+    y[c, 1, b] = bias === nothing ? yc : yc + A(bias[c])
     shift = !step_masked(len, b)
     ntuple(Val(K - 1)) do j
         @inline
@@ -1553,7 +1553,9 @@ function causal_conv_step(x, w, bias, state, lengths)
     Y = promote_type(S, eltype(w), bias === nothing ? S : eltype(bias))
     y, new_state = similar(x, Y, C, 1, b), similar(x, S, C, K - 1, b)
     len = lengths === nothing ? nothing : sequence_lengths(x, lengths, 1, b)
-    causal_conv_step_kernel!(get_backend(x), (256, 1))(y, new_state, x, w, bias, state, len, Val(K);
+    # Julia 1.10 needs the accumulator type as a static parameter on GPU.
+    accum = Val(typeof(_acc(zero(Y))))
+    causal_conv_step_kernel!(get_backend(x), (256, 1))(y, new_state, x, w, bias, state, len, Val(K), accum;
         ndrange=(C, b))
     return y, new_state
 end
