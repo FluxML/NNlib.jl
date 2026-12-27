@@ -1010,6 +1010,68 @@ end
   @test test_gradients((y, w) -> sum(∇depthwiseconv_data(y, w, dcdims)), y, w; compare)
 end
 
+@testset "AutoDiff: alpha, $T" for T in (Float64, ComplexF64)
+    x, w = rand(rng, T, 5, 3, 2), rand(rng, T, 3, 3, 3)
+    cdims, dcdims = DenseConvDims(x, w; stride=2, padding=1), DepthwiseConvDims(x, w)
+    y, dy = conv(x, w, cdims), depthwiseconv(x, w, dcdims)
+    ops = (
+        (conv, x, w, cdims),
+        (∇conv_data, y, w, cdims),
+        (∇conv_filter, x, y, cdims),
+        (depthwiseconv, x, w, dcdims),
+        (∇depthwiseconv_data, dy, w, dcdims),
+        (∇depthwiseconv_filter, x, dy, dcdims),
+    )
+    @testset "$f" for (f, a, b, dims) in ops
+        l = rand(rng, T, size(f(a, b, dims)))
+        loss(a, b, alpha) = real(LinearAlgebra.dot(l, f(a, b, dims; alpha)))
+        for alpha in (T <: Complex ? T(1.5, -0.5) : T(1.5), zero(T))
+            grads = gradient(loss, a, b, alpha)
+            @test all(grads .≈ FiniteDifferences.grad(_default_fdm(), loss, a, b, alpha))
+            @test grads[3] isa T
+        end
+    end
+end
+
+# Zygote only reaches the public rule through the one for `_conv_alpha`.
+@testset "rrule of conv with alpha" begin
+    x, w = rand(rng, ComplexF64, 5, 3, 2), rand(rng, ComplexF64, 3, 3, 3)
+    cdims = DenseConvDims(x, w; stride=2, padding=1)
+    alpha = 1.5 - 0.5im
+    y, back = rrule(conv, x, w, cdims; alpha)
+    Δ = rand(rng, ComplexF64, size(y))
+    grads = map(ChainRulesTestUtils.unthunk, back(Δ)[2:3])
+    ref = FiniteDifferences.j′vp(_default_fdm(), (x, w) -> conv(x, w, cdims; alpha), Δ, x, w)
+    @test all(grads .≈ ref)
+end
+
+@testset "AutoDiff: alpha, second order" begin
+    x, w = rand(rng, 5, 3, 2), rand(rng, 3, 3, 3)
+    cdims = DenseConvDims(x, w)
+    # d/dalpha of the gradient for `x`, and d/dx of the gradient for `alpha`
+    f(x, alpha) = sum(abs2, conv(x, w, cdims; alpha))
+    g(alpha) = sum(abs2, gradient(x -> f(x, alpha), x)[1])
+    h(x) = gradient(alpha -> f(x, alpha), 1.5)[1]
+    @test gradient(g, 1.5)[1] ≈ FiniteDifferences.grad(_default_fdm(), g, 1.5)[1]
+    @test ForwardDiff.gradient(h, x) ≈ FiniteDifferences.grad(_default_fdm(), h, x)[1]
+end
+
+@testset "AutoDiff: alpha after the output is overwritten" begin
+    x, w = rand(rng, 5, 3, 2), rand(rng, 3, 3, 3)
+    cdims = DenseConvDims(x, w)
+    y, back = Zygote.pullback(alpha -> conv(x, w, cdims; alpha), 2.0)
+    y1 = y ./ 2
+    fill!(y, NaN)
+    @test back(one.(y))[1] ≈ sum(y1)
+end
+
+@testset "AutoDiff: alpha in Float16" begin
+    # The sum of the output is past 2048, where a `Float16` stops growing.
+    x, w = ones(Float16, 4096, 1, 1), ones(Float16, 1, 1, 1)
+    cdims = DenseConvDims(x, w)
+    @test gradient(alpha -> sum(conv(x, w, cdims; alpha)), Float16(1))[1] === Float16(4096)
+end
+
 @static if NNLIB_TEST_ENZYME
 
 # The rules are the same for every spatial rank: test them for 1-D convolutions only.

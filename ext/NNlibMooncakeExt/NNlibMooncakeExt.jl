@@ -116,9 +116,10 @@ _accumulate!(::NoFData, Δ) = nothing
 # arrays take the same rules, as `@from_rrule` cannot convert BFloat16, and tracing them fails.
 const ViewArray{P,N} = SubArray{P,N,<:Union{Array{P},AbstractGPUArray{P}}}
 const PlainArray{P,N} = Union{Array{P,N},AbstractGPUArray{P,N}}
-const ViewFunction = Union{typeof(NNlib.conv),typeof(NNlib.depthwiseconv),
+const ConvFunction = Union{typeof(NNlib.conv),typeof(NNlib.depthwiseconv),
                            typeof(NNlib.∇conv_data),typeof(NNlib.∇depthwiseconv_data),
-                           typeof(NNlib.∇conv_filter),typeof(NNlib.maxpool),
+                           typeof(NNlib.∇conv_filter)}
+const ViewFunction = Union{ConvFunction,typeof(NNlib.maxpool),
                            typeof(NNlib.meanpool),typeof(NNlib.fold),typeof(NNlib.unfold)}
 
 for f in (:conv, :depthwiseconv, :∇conv_data, :∇depthwiseconv_data, :∇conv_filter),
@@ -147,6 +148,30 @@ function Mooncake.rrule!!(::CoDual{typeof(Core.kwcall)}, kw::CoDual{<:NamedTuple
     y, pullback = _chainrules_rrule(primal(f), primal(kw), args)
     kw_rdata = zero_rdata(primal(kw))
     return y, ȳ -> (NoRData(), kw_rdata, NoRData(), pullback(ȳ)...)
+end
+
+# The rules of ChainRules return no cotangent for keywords, but `alpha` of a convolution has one.
+# This is also the rule for arrays: `@from_rrule` gives keywords a zero cotangent.
+function Mooncake.rrule!!(::CoDual{typeof(Core.kwcall)}, kw::CoDual{<:NamedTuple},
+                          f::CoDual{<:ConvFunction}, args::Vararg{CoDual,N}) where {N}
+    pf, pkw, pargs = primal(f), primal(kw), map(primal, args)
+    y, pullback = _chainrules_rrule(pf, pkw, args)
+    kw_rdata = zero_rdata(pkw)
+    function conv_kw_pullback(ȳ)
+        dkw = _add_alpha_cotangent(kw_rdata, pf, pkw, pargs, primal(y), tangent(y))
+        return (NoRData(), dkw, NoRData(), pullback(ȳ)...)
+    end
+    return y, conv_kw_pullback
+end
+
+# As in forward mode, the derivative is the result divided by `alpha`, or a convolution with
+# `alpha=1` where `alpha` is zero.
+function _add_alpha_cotangent(kw_rdata, f, kw, args, y, ȳ)
+    haskey(kw, :alpha) && kw.alpha isa IEEEFloat || return kw_rdata
+    α = kw.alpha
+    dα = iszero(α) ? NNlib._acc_dot(f(args...; merge(kw, (; alpha=one(α)))...), ȳ) :
+        NNlib._acc_dot(y, ȳ) / α
+    return merge(kw_rdata, (; alpha=oftype(α, dα)))
 end
 
 # `batched_mul` of transposed batches, which the rules for arrays leave to be traced down to

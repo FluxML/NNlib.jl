@@ -435,6 +435,31 @@ function mooncake_testsuite(Backend)
         @test d ≈ 12 + 2 * 2 * 3
     end
 
+    # The same in reverse mode, for arrays and for views, which have rules of their own.
+    @testset "reverse mode through alpha" begin
+        x = device(reshape(T[1, 2, 3], 3, 1, 1))
+        w = device(reshape(T[2], 1, 1, 1))
+        cdims, sdims = DenseConvDims(x, w), DepthwiseConvDims(x, w)
+        y = conv(x, w, cdims)
+        ops = (
+            (conv, x, w, cdims), (depthwiseconv, x, w, sdims), (∇conv_data, y, w, cdims),
+            (∇depthwiseconv_data, y, w, sdims), (∇conv_filter, x, y, cdims),
+        )
+        grads(f, args...) = last(Mooncake.value_and_gradient!!(
+            Mooncake.prepare_gradient_cache(f, args...), f, args...))
+        for (op, a, b, dims) in ops
+            f(alpha, a, b) = sum(op(a, b, dims; alpha))
+            ref_a, ref_b = map(cpu, grads((a, b) -> sum(op(a, b, dims)), a, b)[2:3])
+            for alpha in T.((2, 0)), a in (a, view(a, :, :, :))
+                _, dalpha, da, db = grads(f, alpha, a, b)
+                @test dalpha isa T
+                @test dalpha ≈ sum(op(a, b, dims))
+                a isa SubArray || @test cpu(da) ≈ alpha .* ref_a
+                @test cpu(db) ≈ alpha .* ref_b
+            end
+        end
+    end
+
     # Views are not in `SupportedArray`, as `@from_rrule` would add the cotangent to the fdata
     # of the parent, which has its shape. Without a rule Mooncake traces `conv` down to BLAS.
     @testset "convolution and pooling on views" begin
