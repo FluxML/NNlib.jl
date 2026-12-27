@@ -119,11 +119,32 @@ function grad_eltype(x, Δ, other)
     return eltype(x) <: AbstractFloat && T <: AbstractFloat ? eltype(x) : T
 end
 
-# `y = sum(w[j, :] .* x[:, j:(j + size(y, 2) - 1), :] for j in 1:K)`, in one broadcast.
+const SHIFTED_SUM_CHUNK = 16
+
+# `y = sum(w[j, :] .* x[:, j:(j + size(y, 2) - 1), :] for j in 1:K)`.
+# GPU `Broadcast` stops specializing above 32 arguments (`2 * 16` views), so larger kernels
+# accumulate in chunks of at most `SHIFTED_SUM_CHUNK` taps (keeping both the argument count
+# and GPU kernel parameter memory bounded).
 function shifted_sum!(y, w, x, ::Val{K}) where K
     n = size(y, 2)
-    taps = ntuple(j -> view(x, :, j:(j + n - 1), :), Val(K))
-    y .= dot_taps.(ntuple(j -> view(w, j, :), Val(K))..., taps...)
+    K <= SHIFTED_SUM_CHUNK && return shifted_sum_chunk!(y, w, x, n, 0, Val(K), Val(true))
+    nfull, rem = divrem(K, SHIFTED_SUM_CHUNK)
+    shifted_sum_chunk!(y, w, x, n, 0, Val(SHIFTED_SUM_CHUNK), Val(true))
+    for c in 1:(nfull - 1)
+        shifted_sum_chunk!(y, w, x, n, SHIFTED_SUM_CHUNK * c, Val(SHIFTED_SUM_CHUNK), Val(false))
+    end
+    rem > 0 && shifted_sum_chunk!(y, w, x, n, SHIFTED_SUM_CHUNK * nfull, Val(rem), Val(false))
+    return y
+end
+
+function shifted_sum_chunk!(y, w, x, n, off, ::Val{M}, ::Val{isfirst}) where {M, isfirst}
+    taps = ntuple(j -> view(x, :, (off + j):(off + j + n - 1), :), Val(M))
+    ws = ntuple(j -> view(w, off + j, :), Val(M))
+    if isfirst
+        y .= dot_taps.(ws..., taps...)
+    else
+        y .+= dot_taps.(ws..., taps...)
+    end
     return y
 end
 

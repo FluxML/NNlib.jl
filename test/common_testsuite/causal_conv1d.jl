@@ -16,7 +16,7 @@ function causal_conv1d_testsuite(Backend)
     conv(x, w; state=nothing, kws...) =
         cpu.(NNlib.causal_conv1d(device(x), device(w); state=device(state), kws...))
 
-    @testset "forward, K = $K" for K in (1, 2, 4)
+    @testset "forward, K = $K" for K in (1, 2, 4, 17, 33)
         x, w = randn(rng, T, 6, 9, 2), randn(rng, T, K, 6)
         bias, state = randn(rng, T, 6), randn(rng, T, 6, K - 1, 2)
         for bias in (nothing, bias), state in (nothing, state)
@@ -102,6 +102,9 @@ function causal_conv1d_testsuite(Backend)
         @test test_gradients(conv_and_state, x, w, bias, state; test_gpu, compare)
         @test test_gradients((x, w, bias, state) -> conv_and_state(x, w, bias, state; lengths=[3, 7]),
                              x, w, bias, state; test_gpu, compare=AutoZygote())
+        x17, w17 = randn(rng, T, 2, 4, 1), randn(rng, T, 17, 2)
+        b17, s17 = randn(rng, T, 2), randn(rng, T, 2, 16, 1)
+        @test test_gradients(conv_and_state, x17, w17, b17, s17; test_gpu, compare)
     end
 
     # FluxML/NNlib.jl#929: the pullback conjugates for complex numbers, and keeps the dual
