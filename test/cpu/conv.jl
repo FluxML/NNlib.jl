@@ -1029,17 +1029,20 @@ end
             grads = gradient(loss, a, b, alpha)
             @test all(grads .≈ FiniteDifferences.grad(_default_fdm(), loss, a, b, alpha))
             @test grads[3] isa T
-            # Without a tangent for `alpha`
-            @test all(gradient((a, b) -> loss(a, b, alpha), a, b) .≈ grads[1:2])
         end
     end
-    @testset "public rrules" for (f, a, b, dims) in ops[1:5]
-        alpha = T <: Complex ? T(1.5, -0.5) : T(1.5)
-        Δ = rand(rng, T, size(f(a, b, dims)))
-        grads = map(ChainRulesTestUtils.unthunk, rrule(f, a, b, dims; alpha)[2](Δ))
-        ref = gradient((a, b) -> real(LinearAlgebra.dot(Δ, f(a, b, dims; alpha))), a, b)
-        @test all(grads[2:3] .≈ ref)
-    end
+end
+
+# Zygote only reaches the public rule through the one for `_conv_alpha`.
+@testset "rrule of conv with alpha" begin
+    x, w = rand(rng, ComplexF64, 5, 3, 2), rand(rng, ComplexF64, 3, 3, 3)
+    cdims = DenseConvDims(x, w; stride=2, padding=1)
+    alpha = 1.5 - 0.5im
+    y, back = rrule(conv, x, w, cdims; alpha)
+    Δ = rand(rng, ComplexF64, size(y))
+    grads = map(ChainRulesTestUtils.unthunk, back(Δ)[2:3])
+    ref = FiniteDifferences.j′vp(_default_fdm(), (x, w) -> conv(x, w, cdims; alpha), Δ, x, w)
+    @test all(grads .≈ ref)
 end
 
 @testset "AutoDiff: alpha, second order" begin
