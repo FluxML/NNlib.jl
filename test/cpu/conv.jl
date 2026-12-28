@@ -935,6 +935,41 @@ end
     end
 end
 
+# https://github.com/FluxML/NNlib.jl/issues/967
+@testset "im2col tiles and BLAS threads" begin
+    # An im2col matrix that fits in a small tile is one tile, whatever BLAS runs on.
+    for nblas in (nothing, 1, 8)
+        @test NNlib.im2col_tile_rows(28 * 28, 9, Float32, 1, nblas) == 28 * 28
+    end
+    # A bigger one: tasks, and a lone task on one BLAS thread, take small tiles, while a
+    # lone task leaves big ones to BLAS threads.
+    M, K = 128 * 128, 288
+    small = NNlib.IM2COL_TILE_BYTES ÷ (K * sizeof(Float32))
+    @test NNlib.im2col_tile_rows(M, K, Float32, 4, 8) == small
+    @test NNlib.im2col_tile_rows(M, K, Float32, 1, 1) == small
+    @test NNlib.im2col_tile_rows(M, K, Float32, 1, 8) == M
+
+    # Grouped convolutions pass the BLAS threads to their groups: many groups run in
+    # parallel on one BLAS thread each, few run one after another.
+    for (C, g) in ((64, 64), (8, 2))
+        x = randn(rng, Float32, 12, 10, C, 2)
+        w = randn(rng, Float32, 3, 3, C ÷ g, 2C)
+        cdims = DenseConvDims(x, w; padding=1, groups=g)
+        y = conv(x, w, cdims)
+        dy = randn(rng, Float32, size(y))
+        dx = ∇conv_data(dy, w, cdims)
+        dw = ∇conv_filter(x, dy, cdims)
+        for i in 1:g
+            xc = (i - 1) * (C ÷ g) + 1 : i * (C ÷ g)
+            yc = (i - 1) * (2C ÷ g) + 1 : i * (2C ÷ g)
+            cd = DenseConvDims(x[:, :, xc, :], w[:, :, :, yc]; padding=1)
+            @test y[:, :, yc, :] ≈ conv(x[:, :, xc, :], w[:, :, :, yc], cd)
+            @test dx[:, :, xc, :] ≈ ∇conv_data(dy[:, :, yc, :], w[:, :, :, yc], cd)
+            @test dw[:, :, :, yc] ≈ ∇conv_filter(x[:, :, xc, :], dy[:, :, yc, :], cd)
+        end
+    end
+end
+
 # https://github.com/FluxML/NNlib.jl/pull/171
 @testset "conv_direct! - Check Sizes" begin
     x_size = (6, 7, 8, 5, 3)

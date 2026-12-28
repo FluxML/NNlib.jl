@@ -223,9 +223,11 @@ function run_grouped_im2col!(worker, ngroups::Int, refarr, wsdims)
         # spawned closures capture it.
         run_grouped_im2col_parallel!(worker, ngroups, refarr, wsdims, nt)
     else
-        col = similar(refarr, wsdims(nt))
+        # Read once for all groups, as `get_num_threads` takes a global lock (#967).
+        nblas = get_num_threads()
+        col = similar(refarr, wsdims(nt, nblas))
         for gi in 1:ngroups
-            worker(gi, col, nt)
+            worker(gi, col, nt, nblas)
         end
     end
     return nothing
@@ -233,15 +235,16 @@ end
 
 function run_grouped_im2col_parallel!(worker, ngroups::Int, refarr, wsdims,
                                       nchunks::Int)
+    # BLAS runs on one thread here, which the groups are told rather than look up (#967).
     with_single_threaded_blas() do
-        rows, K, _ = wsdims(1)
+        rows, K, _ = wsdims(1, 1)
         col = similar(refarr, rows, K, nchunks)
         Threads.@sync for (ci, chunk) in
                 enumerate(Iterators.partition(1:ngroups, cld(ngroups, nchunks)))
             Threads.@spawn begin
                 cs = view(col, :, :, ci:ci)
                 for gi in chunk
-                    worker(gi, cs, 1)
+                    worker(gi, cs, 1, 1)
                 end
             end
         end
@@ -265,14 +268,15 @@ for (front_name, backend, signature) in (
             w_cs = collect(Iterators.partition(1:size(in2, 5),
                                     channels_out(cdims) ÷ groupcount(cdims)))
             nbatch = size(in1, 5)
-            wsdims(ntasks) = conv_im2col_dims(cdims2, T, nbatch, ntasks)
-            function conv_group(gi, col, ntasks)
+            wsdims(ntasks, nblas) = conv_im2col_dims(cdims2, T, nbatch, ntasks, nblas)
+            function conv_group(gi, col, ntasks, nblas)
                 xc = x_cs[gi]; wc = w_cs[gi]
                 x = @view in1[:, :, :, xc, :]
                 w = @view in2[:, :, :, :, wc]
                 y = @view out[:, :, :, wc, :]
                 $(Symbol("$(front_name)_$(backend)!"))(y, x, w, cdims2;
-                                                       col=col, ntasks=ntasks, kwargs...)
+                                                       col=col, ntasks=ntasks, nblas=nblas,
+                                                       kwargs...)
             end
             run_grouped_im2col!(conv_group, length(x_cs), in1, wsdims)
         end
@@ -341,14 +345,16 @@ for (front_name, backend, signature) in (
             dy_cs = collect(Iterators.partition(1:size(in1, 4),
                                         channels_out(cdims) ÷ groupcount(cdims)))
             nbatch = size(out, 5)
-            wsdims(ntasks) = ∇conv_data_im2col_dims(cdims2, T, nbatch, ntasks)
-            function ∇conv_data_group(gi, col, ntasks)
+            wsdims(ntasks, nblas) =
+                ∇conv_data_im2col_dims(cdims2, T, nbatch, ntasks, nblas)
+            function ∇conv_data_group(gi, col, ntasks, nblas)
                 xc = dx_cs[gi]; yc = dy_cs[gi]; wc = w_cs[gi]
                 dxv = @view out[:, :, :, xc, :]
                 dyv = @view in1[:, :, :, yc, :]
                 wv = @view in2[:, :, :, :, wc]
                 $(Symbol("$(front_name)_$(backend)!"))(dxv, dyv, wv, cdims2;
-                                                       col=col, ntasks=ntasks, kwargs...)
+                                                       col=col, ntasks=ntasks, nblas=nblas,
+                                                       kwargs...)
             end
             run_grouped_im2col!(∇conv_data_group, length(dx_cs), out, wsdims)
         end
@@ -417,14 +423,16 @@ for (front_name, backend, signature) in (
             x_cs = collect(Iterators.partition(1:size(in1, 4),
                                     channels_in(cdims) ÷ groupcount(cdims)))
             nbatch = size(in1, 5)
-            wsdims(ntasks) = ∇conv_filter_im2col_dims(cdims2, T, nbatch, ntasks)
-            function ∇conv_filter_group(gi, col, ntasks)
+            wsdims(ntasks, nblas) =
+                ∇conv_filter_im2col_dims(cdims2, T, nbatch, ntasks, nblas)
+            function ∇conv_filter_group(gi, col, ntasks, nblas)
                 wc = dw_cs[gi]; xc = x_cs[gi]; yc = dy_cs[gi]
                 x = @view in1[:, :, :, xc, :]
                 dy = @view in2[:, :, :, yc, :]
                 dw = @view out[:, :, :, :, wc]
                 $(Symbol("$(front_name)_$(backend)!"))(dw, x, dy, cdims2;
-                                                       col=col, ntasks=ntasks, kwargs...)
+                                                       col=col, ntasks=ntasks, nblas=nblas,
+                                                       kwargs...)
             end
             run_grouped_im2col!(∇conv_filter_group, length(dw_cs), out, wsdims)
         end
