@@ -18,8 +18,14 @@ const IM2COL_TILE_BYTES = 2^19
 const IM2COL_BLAS_TILE_BYTES = 2^27
 const IM2COL_MIN_TILE_ROWS = 64
 
-function im2col_tile_rows(M, K, ::Type{T}, nt) where {T}
-    bytes = nt > 1 || get_num_threads() == 1 ? IM2COL_TILE_BYTES : IM2COL_BLAS_TILE_BYTES
+# `nblas` is the number of BLAS threads, or `nothing` to look it up. `get_num_threads`
+# takes a global lock in libblastrampoline, so the grouped convolutions read it once and
+# pass it to every group, rather than have all their tasks call it at once (#967).
+function im2col_tile_rows(M, K, ::Type{T}, nt, nblas=nothing) where {T}
+    # Both tile sizes hold all `M` rows when the small one does.
+    M * K * sizeof(T) <= IM2COL_TILE_BYTES && return M
+    small = nt > 1 || (nblas === nothing ? get_num_threads() : nblas) == 1
+    bytes = small ? IM2COL_TILE_BYTES : IM2COL_BLAS_TILE_BYTES
     return min(max(bytes ÷ (K * sizeof(T)), IM2COL_MIN_TILE_ROWS), M)
 end
 
@@ -36,16 +42,17 @@ end
 
 # Workspace of `conv_im2col!`, whose tasks share the tiles of all images: these are cut
 # finely enough to give every task work when there are fewer images than tasks.
-function conv_im2col_dims(cdims::ConvDims, ::Type{T}, nbatch, ntasks) where {T}
+function conv_im2col_dims(cdims::ConvDims, ::Type{T}, nbatch, ntasks,
+                          nblas=nothing) where {T}
     M = prod(output_size(cdims))
     K = prod(kernel_size(cdims)) * channels_in(cdims)
     ntasks = im2col_ntasks(cdims, nbatch, ntasks)
-    rows = im2col_tile_rows(M, K, T, ntasks)
+    rows = im2col_tile_rows(M, K, T, ntasks, nblas)
     if ntasks > nbatch > 0
         rows = min(rows, cld(M, cld(ntasks, nbatch)))
     end
     nt = clamp(nbatch * cld(M, rows), 1, ntasks)
-    return nt > 1 ? (rows, K, nt) : (im2col_tile_rows(M, K, T, 1), K, 1)
+    return nt > 1 ? (rows, K, nt) : (im2col_tile_rows(M, K, T, 1, nblas), K, 1)
 end
 
 # `∇conv_data_im2col!` threads over slabs of `blk` indices along the outermost output
@@ -64,12 +71,13 @@ end
 
 axis_stride(out, ax) = ax == 1 ? 1 : ax == 2 ? out[1] : out[1]*out[2]
 
-function ∇conv_data_im2col_dims(cdims::ConvDims, ::Type{T}, nbatch, ntasks) where {T}
+function ∇conv_data_im2col_dims(cdims::ConvDims, ::Type{T}, nbatch, ntasks,
+                                nblas=nothing) where {T}
     out = output_size(cdims)
     K = prod(kernel_size(cdims)) * channels_in(cdims)
     ax, blk, nslab = ∇conv_data_im2col_slabs(cdims, nbatch, ntasks)
     nt = clamp(nbatch * cld(nslab, 2), 1, im2col_ntasks(cdims, nbatch, ntasks))
-    rows = im2col_tile_rows(blk * axis_stride(out, ax), K, T, nt)
+    rows = im2col_tile_rows(blk * axis_stride(out, ax), K, T, nt, nblas)
     return rows, K, nt
 end
 
@@ -79,13 +87,14 @@ end
 # the batch and summing them costs little next to the GEMMs.
 const IM2COL_MIN_TASK_ROWS = 256
 
-function ∇conv_filter_im2col_dims(cdims::ConvDims, ::Type{T}, nbatch, ntasks) where {T}
+function ∇conv_filter_im2col_dims(cdims::ConvDims, ::Type{T}, nbatch, ntasks,
+                                  nblas=nothing) where {T}
     M = prod(output_size(cdims))
     K = prod(kernel_size(cdims)) * channels_in(cdims)
     nt = clamp(nbatch * M ÷ max(IM2COL_MIN_TASK_ROWS, channels_out(cdims)), 1,
                im2col_ntasks(cdims, nbatch, ntasks))
-    nt == 1 && return im2col_tile_rows(M, K, T, 1), K, 1
-    rows = im2col_tile_rows(M, K, T, nt)
+    nt == 1 && return im2col_tile_rows(M, K, T, 1, nblas), K, 1
+    rows = im2col_tile_rows(M, K, T, nt, nblas)
     if nt > nbatch
         rows = min(rows, cld(M, cld(nt, nbatch)))
     end
@@ -139,7 +148,8 @@ function conv_im2col!(
                 w::AbstractArray{T,5}, cdims::DenseConvDims;
                 col::Union{Nothing,AbstractArray{T,3}}=nothing,
                 alpha::T=T(1), beta::T=T(0),
-                ntasks::Int=nthreads()) where {T}
+                ntasks::Int=nthreads(),
+                nblas::Union{Nothing,Int}=nothing) where {T}
     check_dims(size(x), size(w), size(y), cdims)
 
     #   COL   *    W    ->    Y
@@ -164,7 +174,7 @@ function conv_im2col!(
     # to write. See issue #760.
     nbatch == 0 && return y
 
-    ws_rows, _, nt = conv_im2col_dims(cdims, T, nbatch, ntasks)
+    ws_rows, _, nt = conv_im2col_dims(cdims, T, nbatch, ntasks, nblas)
     col = col === nothing ? similar(x, ws_rows, K, nt) : col
     rows = min(ws_rows, size(col, 1))
     ntiles = cld(M, rows)
@@ -198,7 +208,8 @@ function ∇conv_filter_im2col!(
                 dy::AbstractArray{T,5}, cdims::DenseConvDims;
                 col::Union{Nothing,AbstractArray{T,3}}=nothing,
                 alpha::T=T(1), beta::T=T(0),
-                ntasks::Int=nthreads()) where {T}
+                ntasks::Int=nthreads(),
+                nblas::Union{Nothing,Int}=nothing) where {T}
     check_dims(size(x), size(dw), size(dy), cdims)
 
     #   COL'   *   dY   ->    dW
@@ -231,7 +242,7 @@ function ∇conv_filter_im2col!(
     end
 
     nbatch = size(x, 5)
-    ws_rows, _, nt = ∇conv_filter_im2col_dims(cdims, T, nbatch, ntasks)
+    ws_rows, _, nt = ∇conv_filter_im2col_dims(cdims, T, nbatch, ntasks, nblas)
     col = col === nothing ? similar(dw, ws_rows, M, nt) : col
     rows = min(ws_rows, size(col, 1))
     ntiles = cld(K, rows)
@@ -286,7 +297,8 @@ function ∇conv_data_im2col!(
                 w::AbstractArray{T,5}, cdims::DenseConvDims;
                 col::Union{Nothing,AbstractArray{T,3}}=nothing,
                 alpha::T=T(1), beta::T=T(0),
-                ntasks::Int=nthreads()) where {T}
+                ntasks::Int=nthreads(),
+                nblas::Union{Nothing,Int}=nothing) where {T}
     check_dims(size(dx), size(w), size(dy), cdims)
 
     #    dY        W'   ->    dX
@@ -313,7 +325,7 @@ function ∇conv_data_im2col!(
     # to write. See #760.
     nbatch == 0 && return dx
 
-    ws_rows, _, nt = ∇conv_data_im2col_dims(cdims, T, nbatch, ntasks)
+    ws_rows, _, nt = ∇conv_data_im2col_dims(cdims, T, nbatch, ntasks, nblas)
     col = col === nothing ? similar(dx, ws_rows, N, nt) : col
     rows = min(ws_rows, size(col, 1))
     ax, blk, nslab = ∇conv_data_im2col_slabs(cdims, nbatch, ntasks)
