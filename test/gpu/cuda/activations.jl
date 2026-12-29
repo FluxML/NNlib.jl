@@ -39,6 +39,16 @@ end
     end
 end
 
+# These broadcasts call cuDNN, whose default for `relu` is to return 0 for NaN.
+@testset "NaN is preserved, $f" for f in (relu, sigmoid, tanh, elu)
+    for T in (Float16, BFloat16, Float32, Float64)
+        x = CuArray(T[NaN, -1, 2])
+        @test isnan.(Array(f.(x))) == [true, false, false]
+        x .= f.(x)
+        @test isnan.(Array(x)) == [true, false, false]
+    end
+end
+
 @testset "input is preserved" begin
     x = CUDA.ones(1)
     @test Array(x) == [1f0]

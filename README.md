@@ -25,6 +25,6 @@ using NNlib, CUDA, cuDNN
 ```
 for CUDA support, or
 ```julia
-using NNlib, AMDGPU
+using NNlib, AMDGPU # or `using NNlib, Metal`
 ```
-for AMDGPU support.
+for AMDGPU and Metal support.

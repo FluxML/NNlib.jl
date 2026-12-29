@@ -123,7 +123,8 @@ else
         end
     end
 
-    test_worker = Returns(nothing)
+    # This file tests concurrent tasks, and needs a worker with several threads.
+    test_worker = name -> name == "gpu/cuda/mul_bias_act" ? addworker(; exeflags = ["--threads=2"]) : nothing
 end
 
 # --- init_code: evaluated at the top level of each test's sandbox module ---

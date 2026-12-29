@@ -113,9 +113,14 @@ y = scaled_dot_product_attention(q, k, v; is_causal=true, q_segments=segments)
 """
 function apply_rotary_embedding(x::AbstractArray, cos::AbstractMatrix, sin::AbstractMatrix;
                                 offset=0, positions=nothing, interleaved::Bool=false)
+    c, s, _ = gather_rotary_tables(x, cos, sin, offset, positions)
+    return rotate_pairs(x, c, s, interleaved)
+end
+
+function gather_rotary_tables(x, cos, sin, offset, positions)
     check_rotary_inputs(x, cos, sin, offset, positions)
     positions = rotary_positions(x, offset, positions)
-    return rotate_pairs(x, gather(cos, positions), gather(sin, positions), interleaved)
+    return gather(cos, positions), gather(sin, positions), positions
 end
 
 function check_rotary_inputs(x::AbstractArray, cos::AbstractMatrix, sin::AbstractMatrix,
@@ -152,21 +157,21 @@ rotary_positions(x::AbstractArray, offset, positions) = positions
 @non_differentiable rotary_positions(::Any...)
 
 # `x` rotated pair by pair by the angles of the cosines `c` and the sines `s`, of size
-# `(head_dim ÷ 2, seq_len, ...)`, or by the opposite angles: one broadcast whose output
+# `(head_dim ÷ 2, seq_len, ...)`, or by the adjoint rotation: one broadcast whose output
 # has the two features of each pair along a dimension of their own.
 function rotate_pairs(x::AbstractArray, c::AbstractArray, s::AbstractArray, interleaved::Bool,
-                      inverse::Bool=false)
+                      adjoint::Bool=false)
     half, len = size(x, 1) ÷ 2, size(x, 3)
     if interleaved
         xp = interleaved_pairs(x)
         y = rotate_pair.(view(xp, 1:1, :, :, :, :), view(xp, 2:2, :, :, :, :),
                          reshape(c, 1, half, 1, len, :), reshape(s, 1, half, 1, len, :),
-                         1:2, inverse)
+                         1:2, adjoint)
     else
         xp = halved_pairs(x)
         y = rotate_pair.(view(xp, :, 1:1, :, :, :), view(xp, :, 2:2, :, :, :),
                          reshape(c, half, 1, 1, len, :), reshape(s, half, 1, 1, len, :),
-                         reshape(1:2, 1, 2), inverse)
+                         reshape(1:2, 1, 2), adjoint)
     end
     return reshape(y, size(x))
 end
@@ -177,19 +182,40 @@ interleaved_pairs(x) = reshape(x, 2, size(x, 1) ÷ 2, size(x, 2), size(x, 3), :)
 halved_pairs(x) = reshape(x, size(x, 1) ÷ 2, 2, size(x, 2), size(x, 3), :)
 
 # The element `k` of the pair `(a, b)` rotated.
-@inline function rotate_pair(a, b, c, s, k, inverse)
-    s = ifelse(inverse, -s, s)
+@inline function rotate_pair(a, b, c, s, k, adjoint)
+    if adjoint
+        c, s = conj(c), -conj(s)
+    end
     return ifelse(k == 1, a * c - b * s, b * c + a * s)
 end
 
-function rrule(::typeof(rotate_pairs), x::AbstractArray, c::AbstractArray, s::AbstractArray,
-               interleaved::Bool)
-    function rotate_pairs_pullback(Δ)
-        dx = rotate_pairs(unthunk(Δ), c, s, interleaved, true)
-        return NoTangent(), dx, NO_ROTARY_TABLE_GRAD, NO_ROTARY_TABLE_GRAD, NoTangent()
+function rrule(::typeof(apply_rotary_embedding), x::AbstractArray, cos::AbstractMatrix,
+               sin::AbstractMatrix; offset=0, positions=nothing, interleaved::Bool=false)
+    c, s, idx = gather_rotary_tables(x, cos, sin, offset, positions)
+    function rotary_pullback(Δ)
+        dy = unthunk(Δ)
+        dx = ProjectTo(x)(rotate_pairs(dy, c, s, interleaved, true))
+        # Keep the scatter inside each thunk so differentiating x alone skips it too.
+        dc = @thunk rotary_table_grad(dy, x, cos, idx, interleaved, false)
+        ds = @thunk rotary_table_grad(dy, x, sin, idx, interleaved, true)
+        return NoTangent(), dx, dc, ds
     end
-    return rotate_pairs(x, c, s, interleaved), rotate_pairs_pullback
+    return rotate_pairs(x, c, s, interleaved), rotary_pullback
 end
 
-const NO_ROTARY_TABLE_GRAD = @not_implemented(
-    "the gradient of `apply_rotary_embedding` with respect to the tables")
+function rotary_table_grad(dy, x, table, positions, interleaved, sine)
+    # Take the real part before scattering into real tables to avoid complex GPU atomics.
+    part = eltype(table) <: Real ? real : identity
+    function contributions(pairs, ::Val{dim}) where dim
+        xp, dp = pairs(x), pairs(dy)
+        a, b = selectdim(xp, dim, 1), selectdim(xp, dim, 2)
+        da, db = selectdim(dp, dim, 1), selectdim(dp, dim, 2)
+        return sine ? (@. part(db * conj(a) - da * conj(b))) : (@. part(da * conj(a) + db * conj(b)))
+    end
+    g = interleaved ? contributions(interleaved_pairs, Val(1)) : contributions(halved_pairs, Val(2))
+
+    # Sum over heads, and over the batch when positions are shared.
+    dims = length(positions) == size(x, 3) ? (2, 4) : (2,)
+    dt = reshape(sum(g; dims), size(table, 1), size(positions)...)
+    return ProjectTo(table)(∇gather_src(dt, size(table), positions))
+end

@@ -22,7 +22,8 @@ pieces, each starting from the `new_state` of the previous one, gives the convol
 the whole sequence: this is how a decoder passes its tokens one at a time. On the GPU
 backends, a single token outside of differentiation is one kernel.
 
-Returns `y`, of the size of `x`, and `new_state`.
+Returns `y`, of the size of `x`, and `new_state`. For `Float16` and `BFloat16` arguments, `y`
+is computed in `Float32` and rounded once.
 
 # Keywords
 
@@ -60,6 +61,8 @@ function causal_conv1d(x::AbstractArray{<:Any,3}, w::AbstractMatrix;
     xs = state === nothing ? pad_zeros(x, (K - 1, 0); dims=2) : cat(state, x; dims=2)
     y = causal_conv(xs, w)
     y = bias === nothing ? y : y .+ bias
+    T = promote_type(eltype(xs), eltype(w), bias === nothing ? eltype(w) : eltype(bias))
+    y = eltype(y) === T ? y : T.(y)
     return y, causal_conv_state(xs, K, lengths)
 end
 
@@ -79,12 +82,13 @@ end
 @non_differentiable check_causal_conv1d(::Any...)
 
 # The convolution of `xs`, of size `(channels, kernel_size - 1 + seq_len, batch_size)`,
-# without padding. On CUDA this is faster than cuDNN's grouped convolution, which needs
-# the channels as the second dimension.
+# without padding, in `Float32` for half precision. On CUDA this is faster than cuDNN's
+# grouped convolution, which needs the channels as the second dimension.
 function causal_conv(xs::AbstractArray{<:Any,3}, w::AbstractMatrix)
     K = size(w, 1)
     n = size(xs, 2) - K + 1
-    y = similar(xs, promote_type(eltype(xs), eltype(w)), size(xs, 1), n, size(xs, 3))
+    T = typeof(_acc(zero(promote_type(eltype(xs), eltype(w)))))
+    y = similar(xs, T, size(xs, 1), n, size(xs, 3))
     return shifted_sum!(y, w, xs, Val(K))
 end
 
@@ -123,7 +127,8 @@ function shifted_sum!(y, w, x, ::Val{K}) where K
     return y
 end
 
-@inline dot_taps(args::Vararg{Any,M}) where M = sum(ntuple(j -> args[j] * args[M ÷ 2 + j], Val(M ÷ 2)))
+@inline dot_taps(args::Vararg{Any,M}) where M =
+    sum(ntuple(j -> _acc(args[j]) * _acc(args[M ÷ 2 + j]), Val(M ÷ 2)))
 
 # The last `K - 1` inputs of `xs`, or those before the end of each sequence.
 causal_conv_state(xs, K, ::Nothing) = xs[:, (end - K + 2):end, :]

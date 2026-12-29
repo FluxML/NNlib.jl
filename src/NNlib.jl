@@ -86,6 +86,9 @@ export conv_bias_act, conv_bias_act!
 include("bias_act.jl")
 export bias_act!
 
+include("mul_bias_act.jl")
+export mul_bias_act, mul_bias_act!
+
 include("fold.jl")
 
 include("ctc.jl")

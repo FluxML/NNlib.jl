@@ -10,6 +10,9 @@ NNlib.within_gradient(x::AbstractArray{<:Dual}) = true
 # running-mean/var buffers (see NNlib's `_update_running_stats!`).
 NNlib._value(x::Dual) = ForwardDiff.value(x)
 
+# `dropout` draws its random mask in the value type, as `rand!` cannot produce `Dual`s.
+NNlib._rand_eltype(::Type{Dual{T,V,N}}) where {T,V,N} = NNlib._rand_eltype(V)
+
 function NNlib._bilinear(f::F, a::AbstractArray{D}, b::AbstractArray{<:Real},
                          args...; kwargs...) where {F,D<:Dual}
     return _bilinear_dual(f, D, a, b, args...; kwargs...)
@@ -50,5 +53,17 @@ function _bilinear_dual(f::F, ::Type{Dual{Tag,V,P}}, a, b, args...; kwargs...) w
     make_dual(value, ps...) = Dual{Tag}(value, ps)
     return make_dual.(y, partials...)
 end
+
+# Dual numbers in an optional argument of `ssd_scan` or `gated_delta_rule` (`D`,
+# `initial_state`) are carried through, see `NNlib.dual_eltype`.
+NNlib.dual_eltype(x::AbstractArray{<:ForwardDiff.Dual}) = eltype(x)
+
+# A scan output of dual numbers, from a dual in another argument than `x`, as duals at the
+# precision of `x`, consistent with a dual `x` and with the plain call.
+NNlib.scan_output(y::AbstractArray{<:ForwardDiff.Dual}, x::AbstractArray{<:AbstractFloat}) =
+    with_value_type(eltype(y), eltype(x)).(y)
+with_value_type(::Type{ForwardDiff.Dual{Tg,V,N}}, ::Type{S}) where {Tg,V,N,S} =
+    ForwardDiff.Dual{Tg,with_value_type(V, S),N}
+with_value_type(::Type{<:Real}, ::Type{S}) where {S} = S
 
 end

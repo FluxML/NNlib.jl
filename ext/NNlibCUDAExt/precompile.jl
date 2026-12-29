@@ -15,6 +15,7 @@ using PrecompileTools: @compile_workload
         for σ in (identity, relu, tanh, sigmoid)
             precompile(bias_act!, (typeof(σ), A, A))
             precompile(bias_act!, (typeof(σ), M, V))
+            precompile(mul_bias_act, (M, M, V, typeof(σ)))
         end
         for σ in (leakyrelu, gelu, swish, softplus, tanh_fast)
             precompile(broadcast, (typeof(σ), A))

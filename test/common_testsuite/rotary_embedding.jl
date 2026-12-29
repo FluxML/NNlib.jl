@@ -1,4 +1,5 @@
 using NNlib: apply_rotary_embedding, rotary_embedding_table
+using ChainRulesCore: AbstractThunk, unthunk
 
 function rotary_embedding_testsuite(Backend)
     device(x) = adapt(Backend(), x)
@@ -103,20 +104,47 @@ function rotary_embedding_testsuite(Backend)
     end
 
     @testset "gradients" begin
-        c, s = rotary_embedding_table(8, 30, T)
-        dc, ds = device(c), device(s)
+        c, s = rotary_embedding_table(4, 8, T)
+        x = randn(T, 4, 2, 3, 2)
+        positions = [3 1; 1 4; 3 3]
         compare = test_gpu ? [AutoZygote(), AutoEnzyme()] : [AutoZygote(), AutoEnzyme(), AutoMooncake()]
-        x = randn(T, 8, 2, 5, 3)
-        for interleaved in (false, true), kws in ((;), (; offset=4), (; offset=[1, 2, 3]),
-                                                  (; positions=rand(1:30, 5, 3)))
-            @test test_gradients(x -> apply_rotary_embedding(x, c, s; interleaved, kws...), x;
-                                 f_gpu = x -> apply_rotary_embedding(x, dc, ds; interleaved, kws...),
-                                 test_gpu, compare)
+        @test test_gradients((x, c, s) -> apply_rotary_embedding(x, c, s; interleaved=true, positions),
+                             x, c, s; test_gpu, compare)
+
+        w = randn(T, size(x))
+        dx, dc, ds, dw = device.((x, c, s, w))
+        shared = repeat(1:3, 1, 2)
+        offset = [1, 2]
+        cases = (((;), shared), ((; offset=4), shared .+ 4),
+                 ((; offset), shared .+ offset'), ((; positions=device(positions)), positions))
+        for interleaved in (false, true), (kws, p) in cases
+            _, back = rrule(apply_rotary_embedding, dx, dc, ds; interleaved, kws...)
+            _, gx, gc, gs = back(dw)
+            @test gc isa AbstractThunk && gs isa AbstractThunk
+            @test cpu(gx) ≈ rotary_reference(w, c, -s, p; interleaved)
+
+            # The rotation is linear in the tables, so probe one entry at a time.
+            gc_ref, gs_ref = zero(c), zero(s)
+            for i in eachindex(c)
+                e = zero(c)
+                e[i] = 1
+                gc_ref[i] = sum(w .* rotary_reference(x, e, zero(s), p; interleaved))
+                gs_ref[i] = sum(w .* rotary_reference(x, zero(c), e, p; interleaved))
+            end
+            @test cpu(unthunk(gc)) ≈ gc_ref
+            @test cpu(unthunk(gs)) ≈ gs_ref
+        end
+
+        if !test_gpu
+            z = reshape(ComplexF64[im, 0, im, 0], 2, 1, 2)
+            ct, st = rotary_embedding_table(2, 2, Float32)
+            gc, gs = gradient((c, s) -> sum(abs2, apply_rotary_embedding(z, c, s)), ct, st)
+            @test gc isa Matrix{Float32} && gc ≈ 2ct
+            @test gs isa Matrix{Float32} && gs ≈ 2st
         end
 
         # Enzyme without runtime activity, for any of `x` and the tables constant
         if NNLIB_TEST_ENZYME && !test_gpu
-            w = randn(T, size(x))
             loss(x, c, s) = sum(w .* apply_rotary_embedding(x, c, s; offset=2))
             gx = Zygote.gradient(x -> loss(x, c, s), x)[1]
             gc, gs = (FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), f, a)[1]
@@ -131,8 +159,7 @@ function rotary_embedding_testsuite(Backend)
         end
 
         # the pullback is the opposite rotation
-        dx = device(x)
-        y, back = rrule(NNlib.rotate_pairs, dx, dc[:, 4:8], ds[:, 4:8], false)
+        y, back = rrule(apply_rotary_embedding, dx, dc, ds; offset=3)
         @test cpu(back(y)[2]) ≈ x
     end
 end

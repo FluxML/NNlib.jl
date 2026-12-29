@@ -770,9 +770,9 @@ end
     true,
 )
 
-# ChainRules' `∇scatter_src` for `max`/`min` gives the full cotangent to every tied source,
-# so the gradient sums to the tie multiplicity rather than to 1, not a subdifferential
-# member. Dividing by the count picks the symmetric member; `init` competes for the same
+# For `max`/`min`, a full cotangent for every tied source would make the gradient sum to the
+# tie multiplicity rather than to 1, not a subdifferential member. Dividing by the count picks
+# the symmetric member, as ChainRules' `∇scatter_src` does; `init` competes for the same
 # extremum, so a source tied with it gets `1/(m+1)`. Returns `init`'s share, or `nothing`
 # when it has no rdata slot to receive one.
 @inline function _scatter_extremum_grads!(

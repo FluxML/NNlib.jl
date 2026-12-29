@@ -81,7 +81,8 @@ function ssd_scan(x::AbstractArray{<:Any,4}, dt::AbstractArray{<:Any,3}, A::Abst
                   D=nothing, initial_state=nothing, lengths=nothing, chunk_size::Integer=128)
     check_ssd_scan(x, dt, A, B, C, D, initial_state, chunk_size)
     P, h, n, b = size(x)
-    T = promote_type(Float32, eltype(x), eltype(dt), eltype(A), eltype(B), eltype(C))
+    T = promote_type(Float32, eltype(x), eltype(dt), eltype(A), eltype(B), eltype(C),
+                     dual_eltype(initial_state))
     if n == 1 && !within_gradient(x) && step_kernels_apply(size(B, 1), x, dt, A, B, C, D, initial_state)
         return ssd_step_kernel(T, scan_dense.((x, dt, A, B, C, D, initial_state))..., lengths)
     end
@@ -99,9 +100,20 @@ function ssd_scan(x::AbstractArray{<:Any,4}, dt::AbstractArray{<:Any,3}, A::Abst
     state = initial_state === nothing ? nothing : T.(initial_state)
     y, state = n == 1 ? ssd_step(xT, dt, A, repeat_heads(B, r), repeat_heads(C, r), state) :
                         ssd_chunked(xT, dt, A, B, C, state, chunk_size)
-    y = D === nothing ? y : y .+ reshape(T.(D), 1, h) .* xT
-    return eltype(y) == eltype(x) ? y : eltype(x).(y), state
+    # `D` only enters the skip connection, so a dual number in it is carried there and not
+    # through the scan, which then stays on the plain (BLAS) path
+    y = D === nothing ? y : y .+ reshape(promote_type(T, dual_eltype(D)).(D), 1, h) .* xT
+    return scan_output(y, x), state
 end
+
+# Dual numbers (ForwardDiff, or `Zygote.hessian`) in an optional argument have to be carried
+# through the computation, while other element types of it, e.g. a real-valued `ComplexF32`,
+# are converted to the precision of the scan. Extended in `NNlibForwardDiffExt`.
+dual_eltype(x) = Union{}
+
+# The output in the precision of `x`, e.g. Float16 when the scan ran in Float32. For an output
+# of dual numbers, `NNlibForwardDiffExt` keeps the duals and converts their values.
+scan_output(y, x) = eltype(y) == eltype(x) ? y : eltype(x).(y)
 
 function check_ssd_scan(x, dt, A, B, C, D, initial_state, chunk_size)
     P, h, n, b = size(x)
@@ -258,7 +270,8 @@ function gated_delta_rule(q::AbstractArray{<:Any,4}, k::AbstractArray{<:Any,4},
     check_gated_delta_rule(q, k, v, g, beta, initial_state, chunk_size)
     dk, hk, n, b = size(q)
     h = size(v, 2)
-    T = promote_type(Float32, eltype(q), eltype(k), eltype(v), eltype(g), eltype(beta))
+    T = promote_type(Float32, eltype(q), eltype(k), eltype(v), eltype(g), eltype(beta),
+                     dual_eltype(initial_state))
     scale = T(something(scale, 1 / sqrt(T(dk))))
     if n == 1 && !within_gradient(q) && step_kernels_apply(dk, q, k, v, g, beta, initial_state)
         return delta_step_kernel(scan_dense.((q, k, v, g, beta))..., scale, scan_dense(initial_state), lengths)
@@ -275,7 +288,7 @@ function gated_delta_rule(q::AbstractArray{<:Any,4}, k::AbstractArray{<:Any,4},
     state = initial_state === nothing ? nothing : T.(initial_state)
     o, state = n == 1 ? gated_delta_step(q, k, T.(v), g, beta, state) :
                         gated_delta_chunked(q, k, T.(v), g, beta, state, chunk_size)
-    return eltype(o) == eltype(v) ? o : eltype(v).(o), state
+    return scan_output(o, v), state
 end
 
 function check_gated_delta_rule(q, k, v, g, beta, initial_state, chunk_size)

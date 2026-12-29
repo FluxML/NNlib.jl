@@ -13,10 +13,11 @@ attention_compute_type(::Type{T}) where {T} = sizeof(T) < 4 ? Float32 : T
 # Whether the fused implementation computes `scaled_dot_product_attention` for these
 # `(head_dim, nheads, seq_len, batch_size)` arrays. It needs dense arrays of one of the
 # floating-point types above living on the same device, and no dropout: the weights
-# `fdrop` would act on are never formed.
+# `fdrop` would act on are never formed. For `Array`s without a bias or a mask the answer
+# has to follow from the types alone: Zygote does not infer the gradient across a branch
+# that may take the materialized implementation, whose pullback has too large a type.
 function fused_attention_applies(q::AA4{T}, k::AA4{T}, v::AA4{T}, bias, fdrop, mask) where {T<:FusedAttentionFloat}
     fdrop === identity || return false
-    isempty(q) | isempty(k) | isempty(v) && return false
     fused_attention_arrays(q, k, v, bias, mask) || return false
     sz = (size(k, 3), size(q, 3), size(q, 2), size(q, 4))
     return attention_broadcasts(bias, sz) && attention_broadcasts(mask, sz) &&
@@ -35,6 +36,7 @@ fused_attention_arrays(q::Array{T}, k::Array, v::Array, bias::MaybeArray{Real},
 
 function fused_attention_arrays(q::AbstractGPUArray, k::AbstractGPUArray, v::AbstractGPUArray,
                                 bias::MaybeGPUArray{Real}, mask::MaybeGPUArray{Bool})
+    any(isempty, (q, k, v)) && return false
     backend = get_backend(q)
     # the output has the head dimension of the values, the gradients that of the queries too
     return all(x -> x === nothing || get_backend(x) == backend, (k, v, bias, mask)) &&
@@ -55,6 +57,11 @@ attention_broadcasts(x::AbstractArray, sz) =
 # query, as `lse[h, i, b]`.
 function fused_attention(q::AA4{T}, k::AA4{T}, v::AA4{T}, bias, mask, scale, is_causal::Bool,
                          q_offset, q_lengths, kv_lengths, segments, window; lse=nothing) where {T}
+    # the kernels take no empty array, but a check in `fused_attention_applies` would not
+    # follow from the types
+    any(isempty, (q, k, v)) &&
+        return materialized_attention(q, k, v, bias; fdrop=identity, mask, scale, is_causal, window,
+                                      q_offset, q_lengths, kv_lengths, segments)
     o = similar(q, size(v, 1), size(q, 2), size(q, 3), size(q, 4))
     fused_attention!(get_backend(q), o, lse, q, k, v, attention_pad4(bias), attention_pad4(mask),
                      attention_vec_offsets(q_offset), attention_vec(q_lengths), attention_vec(kv_lengths),

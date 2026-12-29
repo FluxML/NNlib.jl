@@ -192,3 +192,16 @@ end
     @test y == pad_fn(x3, (1, 1); dims = 1)
     @test test_gradients(x -> pad_fn(x, 2), rand(4, 1, 2))
 end
+
+# FluxML/Flux.jl#2926
+@testset "type stability ($pad_fn)" for pad_fn in (pad_repeat, pad_reflect, pad_symmetric, pad_circular)
+    x = rand(Float32, 4, 4, 4, 2, 1)
+    pad = (1, 2, 0, 1, 2, 1)
+    y = @inferred pad_fn(x, pad)
+    with_dims(x, pad) = pad_fn(x, pad; dims = (1, 2, 3))
+    @test y == @inferred with_dims(x, pad)
+    @test y == pad_fn(pad_fn(pad_fn(x, (1, 2); dims = 1), (0, 1); dims = 2), (2, 1); dims = 3)
+    @test pad_fn(x, (1, 2, 2, 1); dims = (3, 1)) == pad_fn(x, (2, 1, 1, 2); dims = [1, 3])
+    @test (@inferred pad_fn(x, 1)) == pad_fn(x, (1, 1, 1, 1, 1, 1))
+    @test_throws ArgumentError pad_fn(x, pad; dims = (1, 2))
+end

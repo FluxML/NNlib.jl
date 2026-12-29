@@ -82,79 +82,70 @@ Base.Array{T, N}(b::Union{MtlBatchedAdjOrTrans, WrappedMtlBatchedAdjOrTrans}) wh
 Base.collect(b::Union{MtlBatchedAdjOrTrans, WrappedMtlBatchedAdjOrTrans}) =
     collect(adapt(Array, b))
 
-const MtlFloatArray{T, N} = MtlArray{T, N} where {T<:Union{Float16, Float32}, N}
+# The eltypes MPSGraph takes. Methods must bound `T` in their own `where` clause too:
+# `MtlFloatArray{T, N} where {T, N}` introduces an unbounded `T` and matches any eltype.
+const MtlFloat = Union{Float16, Float32}
+const MtlFloatArray{T, N} = MtlArray{T, N} where {T<:MtlFloat, N}
 
 function supports_mpsgraph_softmax(x::MtlArray, dims)
     return dims isa Integer && 1 <= dims <= ndims(x)
 end
 
 function NNlib.softmax!(y::MtlFloatArray{T, N}, x::MtlFloatArray{T, N};
-                        dims = 1) where {T, N}
+                        dims = 1) where {T<:MtlFloat, N}
     supports_mpsgraph_softmax(x, dims) || return NNlib._softmax!(y, x; dims)
     return Metal.MPSGraphs.graph_softmax!(y, x; dims)
 end
 
 function NNlib.logsoftmax!(y::MtlFloatArray{T, N}, x::MtlFloatArray{T, N};
-                           dims = 1) where {T, N}
+                           dims = 1) where {T<:MtlFloat, N}
     supports_mpsgraph_softmax(x, dims) || return NNlib._logsoftmax!(y, x; dims)
     return Metal.MPSGraphs.graph_logsoftmax!(y, x; dims)
 end
 
 function NNlib.∇softmax!(dx::MtlFloatArray{T, N}, dy::MtlFloatArray{T, N},
-                         y::MtlFloatArray{T, N}; dims = 1) where {T, N}
+                         y::MtlFloatArray{T, N}; dims = 1) where {T<:MtlFloat, N}
     supports_mpsgraph_softmax(y, dims) || return NNlib._∇softmax!(dx, dy, y; dims)
     return Metal.MPSGraphs.graph_softmax_grad!(dx, dy, y; dims)
 end
 
 function NNlib.∇logsoftmax!(dx::MtlFloatArray{T, N}, dy::MtlFloatArray{T, N},
-                            y::MtlFloatArray{T, N}; dims = 1) where {T, N}
+                            y::MtlFloatArray{T, N}; dims = 1) where {T<:MtlFloat, N}
     supports_mpsgraph_softmax(y, dims) || return NNlib._∇logsoftmax!(dx, dy, y; dims)
     return Metal.MPSGraphs.graph_logsoftmax_grad!(dx, dy, y; dims)
 end
 
-function supports_mpsgraph_conv(cdims)
-    return cdims isa NNlib.DenseConvDims{2}
-end
-
-function NNlib.conv!(y::MtlFloatArray{T, 4}, x::MtlFloatArray{T, 4},
-                     w::MtlFloatArray{T, 4}, cdims::NNlib.DenseConvDims{2};
-                     kwargs...) where {T}
-    if supports_mpsgraph_conv(cdims) && isempty(kwargs)
-        return Metal.MPSGraphs.graph_conv!(y, x, w; stride=NNlib.stride(cdims),
-                                           padding=NNlib.padding(cdims),
-                                           dilation=NNlib.dilation(cdims),
-                                           groups=NNlib.groupcount(cdims),
-                                           flipkernel=NNlib.flipkernel(cdims))
-    else
-        return NNlib.conv_im2col!(y, x, w, cdims; kwargs...)
+# MPSGraph overwrites its output, so `alpha` and `beta` are applied separately.
+function mpsgraph_conv!(op!::F, out::MtlArray{T}, in1, in2, cdims, alpha, beta) where {F, T}
+    res = iszero(beta) ? out : similar(out)
+    op!(res, in1, in2; stride=NNlib.stride(cdims), padding=NNlib.padding(cdims),
+        dilation=NNlib.dilation(cdims), groups=NNlib.groupcount(cdims),
+        flipkernel=NNlib.flipkernel(cdims))
+    if !iszero(beta)
+        out .= T(alpha) .* res .+ T(beta) .* out
+    elseif !isone(alpha)
+        out .*= T(alpha)
     end
+    return out
 end
 
-function NNlib.∇conv_data!(dx::MtlFloatArray{T, 4}, dy::MtlFloatArray{T, 4},
-                            w::MtlFloatArray{T, 4}, cdims::NNlib.DenseConvDims{2};
-                            kwargs...) where {T}
-    if supports_mpsgraph_conv(cdims) && isempty(kwargs)
-        return Metal.MPSGraphs.graph_conv_data_grad!(dx, dy, w; stride=NNlib.stride(cdims),
-                                                     padding=NNlib.padding(cdims),
-                                                     dilation=NNlib.dilation(cdims),
-                                                     groups=NNlib.groupcount(cdims),
-                                                     flipkernel=NNlib.flipkernel(cdims))
-    else
-        return NNlib.∇conv_data_im2col!(dx, dy, w, cdims; kwargs...)
+for (f, op) in ((:conv!, :graph_conv!), (:∇conv_data!, :graph_conv_data_grad!),
+                (:∇conv_filter!, :graph_conv_filter_grad!))
+    @eval function NNlib.$f(out::MtlFloatArray{T, 4}, in1::MtlFloatArray{T, 4},
+                            in2::MtlFloatArray{T, 4}, cdims::NNlib.DenseConvDims{2};
+                            alpha=1, beta=0) where {T<:MtlFloat}
+        return mpsgraph_conv!(MPSGraphs.$op, out, in1, in2, cdims, alpha, beta)
     end
-end
 
-function NNlib.∇conv_filter!(dw::MtlFloatArray{T, 4}, x::MtlFloatArray{T, 4},
-                              dy::MtlFloatArray{T, 4}, cdims::NNlib.DenseConvDims{2};
-                              kwargs...) where {T}
-    if supports_mpsgraph_conv(cdims) && isempty(kwargs)
-        return Metal.MPSGraphs.graph_conv_filter_grad!(dw, x, dy; stride=NNlib.stride(cdims),
-                                                       padding=NNlib.padding(cdims),
-                                                       dilation=NNlib.dilation(cdims),
-                                                       groups=NNlib.groupcount(cdims),
-                                                       flipkernel=NNlib.flipkernel(cdims))
-    else
-        return NNlib.∇conv_filter_im2col!(dw, x, dy, cdims; kwargs...)
+    # 1D convolutions run as 2D ones: the generic im2col path calls CPU BLAS with Metal pointers.
+    @eval function NNlib.$f(out::MtlFloatArray{T, 3}, in1::MtlFloatArray{T, 3},
+                            in2::MtlFloatArray{T, 3}, cdims::NNlib.DenseConvDims{1};
+                            kwargs...) where {T<:MtlFloat}
+        NNlib.$f(NNlib.insert_singleton_spatial_dimension(out),
+                 NNlib.insert_singleton_spatial_dimension(in1),
+                 NNlib.insert_singleton_spatial_dimension(in2),
+                 NNlib.insert_singleton_spatial_dimension(cdims); kwargs...)
+        return out
     end
 end
 
@@ -163,7 +154,7 @@ function supports_mpsgraph_pool(pdims)
 end
 
 function NNlib.maxpool!(y::MtlFloatArray{T, 4}, x::MtlFloatArray{T, 4},
-                        pdims::NNlib.PoolDims{2}; kwargs...) where {T}
+                        pdims::NNlib.PoolDims{2}; kwargs...) where {T<:MtlFloat}
     if supports_mpsgraph_pool(pdims) && isempty(kwargs)
         return Metal.MPSGraphs.graph_maxpool!(y, x; kernel=NNlib.kernel_size(pdims),
                                               stride=NNlib.stride(pdims),
@@ -176,7 +167,7 @@ end
 
 function NNlib.∇maxpool!(dx::MtlFloatArray{T, 4}, dy::MtlFloatArray{T, 4},
                          y::MtlFloatArray{T, 4}, x::MtlFloatArray{T, 4},
-                         pdims::NNlib.PoolDims{2}; kwargs...) where {T}
+                         pdims::NNlib.PoolDims{2}; kwargs...) where {T<:MtlFloat}
     if supports_mpsgraph_pool(pdims) && isempty(kwargs)
         return Metal.MPSGraphs.graph_maxpool_grad!(dx, dy, x; kernel=NNlib.kernel_size(pdims),
                                                    stride=NNlib.stride(pdims),
@@ -189,7 +180,7 @@ end
 
 function NNlib.meanpool!(y::MtlFloatArray{T, 4}, x::MtlFloatArray{T, 4},
                          pdims::NNlib.PoolDims{2}; count_include_pad = true,
-                         kwargs...) where {T}
+                         kwargs...) where {T<:MtlFloat}
     if supports_mpsgraph_pool(pdims) && isempty(kwargs)
         return Metal.MPSGraphs.graph_meanpool!(y, x; kernel=NNlib.kernel_size(pdims),
                                                stride=NNlib.stride(pdims),
@@ -204,7 +195,7 @@ end
 function NNlib.∇meanpool!(dx::MtlFloatArray{T, 4}, dy::MtlFloatArray{T, 4},
                           y::MtlFloatArray{T, 4}, x::MtlFloatArray{T, 4},
                           pdims::NNlib.PoolDims{2}; count_include_pad = true,
-                          kwargs...) where {T}
+                          kwargs...) where {T<:MtlFloat}
     if supports_mpsgraph_pool(pdims) && isempty(kwargs)
         return Metal.MPSGraphs.graph_meanpool_grad!(dx, dy, x;
                                                     kernel=NNlib.kernel_size(pdims),

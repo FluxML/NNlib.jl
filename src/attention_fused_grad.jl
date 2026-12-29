@@ -18,6 +18,8 @@
 function fused_attention_grad(dout, o, lse, q::AA4{T}, k::AA4{T}, v::AA4{T}, bias, mask, scale,
                               is_causal::Bool, q_offset, q_lengths, kv_lengths, segments, window) where {T}
     A = attention_compute_type(T)
+    any(isempty, (q, k, v)) &&
+        return zero(q), zero(k), zero(v), scale === nothing ? NoTangent() : zero(A)
     s = attention_scale(A, q, scale)
     # `dq` is left without its factor `scale` when the gradient of the latter is needed
     dq, dk, dv = fused_attention_grad(get_backend(q), dout, o, lse, q, k, v, attention_pad4(bias),

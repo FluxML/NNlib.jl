@@ -47,4 +47,23 @@ function scan_testsuite(Backend)
         @test test_gradients((args...) -> recurrence(args...; checkpointing=false), w, x, h0, c0;
                              test_gpu, compare=AutoZygote(), loss)
     end
+
+    !test_gpu && @testset "pullback cotangents" begin
+        function input_gradient(w, x; checkpointing)
+            step(x_t, i) = (i == 1 ? w .* x_t : copy(x_t), i + 1)
+            y, back = Zygote.pullback(a -> first(NNlib.scan(step, a, 1; dims=2, checkpointing)), x)
+            return only(back(ones(size(y))))
+        end
+        w = big"1e500"
+        @test input_gradient(w, ones(BigFloat, 1, 3); checkpointing=2) == BigFloat[w 1 1]
+        x = ones(1, 3)
+        @test ForwardDiff.derivative(w -> input_gradient(w, x; checkpointing=false)[1], 2.0) == 1
+
+        function named_loss(x)
+            step(x_t, s) = (output=x_t .+ s, state=x_t .+ s)
+            y, s = NNlib.scan(step, x, zeros(1); dims=2)
+            return sum(y) + sum(s)
+        end
+        @test only(gradient(named_loss, x)) == [4.0 3.0 2.0]
+    end
 end

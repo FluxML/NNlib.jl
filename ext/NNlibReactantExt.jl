@@ -6,7 +6,7 @@ using Statistics: mean, var
 
 function NNlib.scan(f, x::AnyTracedRArray, state; dims::Integer, checkpointing=false, mincut::Bool=true)
     nsteps = length(NNlib._scan_times(x, dims))
-    checkpointing = _scan_checkpointing(checkpointing)
+    checkpointing = _scan_checkpointing(checkpointing, nsteps - 1)
     dim = Val(Int(dims))
     x = Reactant.materialize_traced_array(x)
     y_first, state = f(_scan_slice(x, dim, 1), state)
@@ -14,9 +14,11 @@ function NNlib.scan(f, x::AnyTracedRArray, state; dims::Integer, checkpointing=f
     y_first = Reactant.promote_to(TracedRArray, y_first)
     y = _scan_update(similar(y_first, shape), y_first, dim, 1)
     if nsteps > 1
+        state = _scan_carry(state)
         Reactant.@trace checkpointing = checkpointing mincut = mincut for t in 2:nsteps
             y_t, state = f(_scan_slice(x, dim, t), state)
             y = _scan_update(y, y_t, dim, t)
+            state = _scan_carry(state)
         end
     end
     return y, state
@@ -26,8 +28,15 @@ _scan_starts(::Val{D}, t, ::Val{N}) where {D,N} = collect(ntuple(i -> i == D ? t
 
 function _scan_slice(x::TracedRArray{T,N}, dim::Val{D}, t) where {T,N,D}
     shape = collect(Base.setindex(size(x), 1, D))
-    return dropdims(Reactant.Ops.dynamic_slice(x, _scan_starts(dim, t, Val(N)), shape); dims=D)
+    sliced = Reactant.Ops.dynamic_slice(x, _scan_starts(dim, t, Val(N)), shape)
+    return Reactant.materialize_traced_array(dropdims(sliced; dims=D))
 end
+
+# @trace requires a fixed aliasing pattern. A traced copy has the same MLIR value.
+_scan_carry(state) = Reactant.Functors.fmap(_scan_carry_leaf, state; cache=nothing)
+_scan_carry_leaf(x) = x
+_scan_carry_leaf(x::TracedRNumber) = copy(x)
+_scan_carry_leaf(x::AnyTracedRArray) = copy(Reactant.materialize_traced_array(x))
 
 function _scan_update(y::TracedRArray{T,N}, y_t, dim::Val{D}, t) where {T,N,D}
     shape = map(length, NNlib._scan_output_axes(y_t, D, 1))
@@ -37,20 +46,21 @@ function _scan_update(y::TracedRArray{T,N}, y_t, dim::Val{D}, t) where {T,N,D}
     return Reactant.Ops.dynamic_update_slice(y, update, _scan_starts(dim, t, Val(N)))
 end
 
-_scan_checkpointing(checkpointing::Bool) = checkpointing
+_scan_checkpointing(checkpointing::Bool, _) = checkpointing
 
-function _scan_checkpointing(checkpointing::Integer)
+function _scan_checkpointing(checkpointing::Integer, nsteps)
     checkpointing > 0 || throw(ArgumentError("checkpointing must be a positive integer"))
+    nsteps == 0 && return false
     isdefined(Reactant, :Periodic) ||
         throw(ArgumentError("integer checkpointing requires Reactant.Periodic support"))
-    return Reactant.Periodic(Int(checkpointing))
+    return Reactant.Periodic(Int(cld(nsteps, checkpointing)))
 end
 
 @static if isdefined(Reactant, :Periodic)
-    _scan_checkpointing(checkpointing::Reactant.Periodic) = checkpointing
+    _scan_checkpointing(checkpointing::Reactant.Periodic, _) = checkpointing
 end
 @static if isdefined(Reactant, :Binomial)
-    _scan_checkpointing(checkpointing::Reactant.Binomial) = checkpointing
+    _scan_checkpointing(checkpointing::Reactant.Binomial, _) = checkpointing
 end
 
 # Reactant traces an array of `T` as an array of `TracedRNumber{T}`. The normalization
