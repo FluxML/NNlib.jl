@@ -231,7 +231,7 @@ See also [`logsoftmax`](@ref).
 function logsumexp(x::AbstractArray; dims = :)
     # Base's lazy reductions regress for scalar/Float16 sums and fail on Julia 1.10.
     max_ = fast_maximum(x; dims)
-    return max_ .+ log.(sum(_lse_weight.(x, max_); dims))
+    return max_ .+ log.(sum(_lse_weights(x, max_); dims))
 end
 
 function logsumexp(x::AbstractGPUArray; dims = :)
@@ -248,10 +248,19 @@ end
     return ifelse(isnan(w) & !isnan(x), one(w), w)
 end
 
+_all_finite(m::Number) = isfinite(m)
+_all_finite(m::AbstractArray) = all(isfinite, m)
+
+function _lse_weights(x::AbstractArray, max_)
+    return _all_finite(max_) ? _exp.(x .- max_) : _lse_weight.(x, max_)
+end
+
+_lse_weights(x::AnyGPUArray, max_) = _lse_weight.(x, max_)
+
 function rrule(::typeof(logsumexp), x::AbstractArray{T}; dims = :) where {T}
     # The gradient is `softmax`, but both compute `tmp` and its sum so they are worth saving.
     max_ = fast_maximum(x; dims)
-    tmp = _lse_weight.(x, max_)
+    tmp = _lse_weights(x, max_)
     s = sum(tmp; dims)
     y = max_ .+ log.(s)
     logsumexp_pullback(dy) = (NoTangent(), float(T).(unthunk(dy) .* tmp ./ s))

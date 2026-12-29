@@ -22,10 +22,14 @@ function logsumexp_testsuite(Backend)
         @test isnan(y[5])
         @test isequal(cpu(logsumexp(device(T[-Inf, -Inf]))), -Inf)
         @test isequal(cpu(logsumexp(device(T[Inf, -Inf]))), Inf)
-        # a `NaN` anywhere gives `NaN`, also next to an infinite maximum
-        for v in (T[1, NaN, -Inf], T[NaN, Inf], T[NaN, -Inf], T[-Inf, NaN])
+        # a `NaN` anywhere gives `NaN`, also next to an infinite or finite maximum
+        for v in (T[1, NaN, -Inf], T[NaN, Inf], T[NaN, -Inf], T[-Inf, NaN], T[1, NaN, 2])
             @test isnan(cpu(logsumexp(device(v))))
         end
+        xn = T[1 NaN; 2 1]
+        yn = cpu(logsumexp(device(xn); dims=1))
+        @test yn[1] ≈ log(exp(1) + exp(2))
+        @test isnan(yn[2])
     end
 
     @testset "gradient of infinite slices" begin
@@ -38,5 +42,14 @@ function logsumexp_testsuite(Backend)
         # a slice that isn't used gets no gradient, rather than NaN
         dx = cpu(Zygote.gradient(x -> sum(logsumexp(x; dims=1)[:, 4:4]), x)[1])
         @test isequal(dx[:, 1:3], zeros(Float32, 2, 3))
+        # finite-maximum fast path preserves NaN and matches softmax on finite inputs
+        xn = device(Float32[1 NaN; 2 1])
+        dxn = cpu(Zygote.gradient(x -> sum(logsumexp(x; dims=1)), xn)[1])
+        @test dxn[:, 1] ≈ softmax(Float32[1, 2])
+        @test all(isnan, dxn[:, 2])
+        xf = device(Float32[1 3; 2 4])
+        @test cpu(Zygote.gradient(x -> sum(logsumexp(x; dims=1)), xf)[1]) ≈ softmax(Float32[1 3; 2 4]; dims=1)
+        @test cpu(Zygote.gradient(x -> sum(logsumexp(x; dims=2)), xf)[1]) ≈ softmax(Float32[1 3; 2 4]; dims=2)
+        @test cpu(Zygote.gradient(x -> logsumexp(x), xf)[1]) ≈ softmax(Float32[1 3; 2 4]; dims=:)
     end
 end
