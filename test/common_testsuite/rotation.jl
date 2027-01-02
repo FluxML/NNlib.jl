@@ -84,6 +84,16 @@ function rotation_testsuite(Backend)
             end
         end
 
+        @testset "The gradient is the adjoint, also off the center and for non-square images" begin
+            for (sz, rotation_center) in [((5, 5), (3, 1)), ((5, 7), (3, 4)), ((4, 6), (2.5, 3.5))],
+                    angle in (90, 180, 270), method in [:nearest, :bilinear]
+                x, y = device(rand(T, sz..., 1, 1)), device(rand(T, sz..., 1, 1))
+                θ = deg2rad(T(angle))
+                dx = NNlib.∇imrotate(y, x, θ; method, rotation_center)
+                @test sum(NNlib.imrotate(x, θ; method, rotation_center) .* y) ≈ sum(x .* dx)
+            end
+        end
+
         @testset "Integer images" begin
             arr = device(reshape(collect(Int32, 1:16), 4, 4, 1, 1))
             for angle in (0, 90, 180, 30)
