@@ -14,7 +14,7 @@ function rotation_testsuite(Backend)
 
 
         @testset "Compare with ImageTransformations" begin
-            for sz in [(51,51,1,1), (52,52,1,1), (51,52,1,1), (52,51,1,1)]
+            for sz in [(51,51,1,1), (52,52,1,1), (51,52,1,1), (52,51,1,1), (50,52,1,1), (53,51,1,1)]
                 rotation_center = (sz[1:2] .+ 1) ./ 2  
                 arr1 = device(zeros(T, sz))
                 arr1[15:40, 15:40, :, :] .= device(1 .+ randn(T, (26, 26)))                                                                       
@@ -63,6 +63,35 @@ function rotation_testsuite(Backend)
                     @test all(.≈(arr , NNlib.imrotate(arr, deg2rad(360); method)))
                 end
             end
+        end
+
+        @testset "Rotation around a pixel off the center" begin
+            # the half and quarter turns of the image must not take the shortcut for its center
+            for sz in [(5, 5), (4, 4), (5, 7)], rotation_center in [(3, 1), (3, 5), (2, 3)],
+                    angle in (90, 180, 270), method in [:nearest, :bilinear]
+                arr = device(reshape(T.(1:prod(sz)), sz..., 1, 1))
+                res = cpu(NNlib.imrotate(arr, deg2rad(angle); method, rotation_center))[:, :, 1, 1]
+                s, c = round.(Int, sincosd(angle))
+                cy, cx = rotation_center
+                for i in 1:sz[1], j in 1:sz[2]
+                    i0, j0 = c * (i - cy) - s * (j - cx) + cy, s * (i - cy) + c * (j - cx) + cx
+                    # `:bilinear` may lose the pixels at the border to rounding
+                    interior = 1 < i0 < sz[1] && 1 < j0 < sz[2]
+                    inside = 1 <= i0 <= sz[1] && 1 <= j0 <= sz[2]
+                    (method == :nearest || interior || !inside) || continue
+                    @test res[i, j] ≈ (inside ? i0 + sz[1] * (j0 - 1) : 0) atol=1e-2
+                end
+            end
+        end
+
+        @testset "Integer images" begin
+            arr = device(reshape(collect(Int32, 1:16), 4, 4, 1, 1))
+            for angle in (0, 90, 180, 30)
+                res = NNlib.imrotate(arr, deg2rad(T(angle)); method=:nearest)
+                @test eltype(res) == Int32
+                @test cpu(res) == cpu(NNlib.imrotate(T.(arr), deg2rad(T(angle)); method=:nearest))
+            end
+            @test_throws ArgumentError NNlib.imrotate(arr, T(1))
         end
 
         @testset "Test gradients" begin
