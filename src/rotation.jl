@@ -39,10 +39,12 @@ Prepate `sin` and `cos`, creates the output array and converts type
 of `rotation_center` if required.
 """
 function _prepare_imrotate(arr::AbstractArray{T}, θ, rotation_center) where T
-    # needed for rotation matrix
-    θ = mod(real(T)(θ), real(T)(2π))
-    rotation_center = real(T).(rotation_center)
-    sinθ, cosθ = sincos(real(T)(θ)) 
+    # needed for rotation matrix. The angle isn't an integer for an array of integers,
+    # and `Float32` is supported on all GPUs
+    R = real(T) <: Integer ? Float32 : real(T)
+    θ = mod(R(θ), R(2π))
+    rotation_center = R.(rotation_center)
+    sinθ, cosθ = sincos(θ)
     out = similar(arr)
     fill!(out, 0)
     return sinθ, cosθ, rotation_center, out
@@ -68,18 +70,20 @@ function _check_trivial_rotations!(out, arr, θ, rotation_center; adjoint=false)
     if (iseven(size(arr, 1)) && iseven(size(arr, 2)) && 
         rotation_center[1] ≈ size(arr, 1) ÷ 2 + 0.5 && rotation_center[2] ≈ size(arr, 2) ÷ 2 + 0.5) ||
         (isodd(size(arr, 1)) && isodd(size(arr, 2)) && 
-        (rotation_center[1] == size(arr, 1) ÷ 2 + 1 && rotation_center[1] == size(arr, 2) ÷ 2 + 1))
+        (rotation_center[1] == size(arr, 1) ÷ 2 + 1 && rotation_center[2] == size(arr, 2) ÷ 2 + 1))
         # Reversed views rather than `reverse`, which has no GPU kernel in Metal.jl
         # before GPUArrays 12.
         flip1 = PermutedDimsArray(view(arr, size(arr, 1):-1:1, :, :, :), (2, 1, 3, 4))
         flip2 = PermutedDimsArray(view(arr, :, size(arr, 2):-1:1, :, :), (2, 1, 3, 4))
-        if θ ≈ π / 2 
+        # a quarter turn swaps the first two dimensions, so it fits in `out` only if they are equal
+        issquare = size(arr, 1) == size(arr, 2)
+        if issquare && θ ≈ π / 2
             out .= adjoint ? flip2 : flip1
             return true
         elseif θ ≈ π
             out .= view(arr, size(arr, 1):-1:1, size(arr, 2):-1:1, :, :)
             return true
-        elseif θ ≈ 3 / 2 * π
+        elseif issquare && θ ≈ 3 / 2 * π
             out .= adjoint ? flip1 : flip2
             return true
         end
